@@ -6,23 +6,26 @@ pub fn main() {
 
     let model_options = CoreMLModelOptions {
         compute_platform: ComputePlatform::CpuAndANE,
-        ..Default::default()
     };
 
-    let mut model = CoreMLBatchModelWithState::from_buf(file, model_options);
+    let mut model = CoreMLBatchModelWithState::from_buf(file, model_options)
+        .load()
+        .unwrap();
 
     let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
     input.fill(1.0f32);
 
     // Add multiple inputs for batch processing
     for i in 0..10 {
-        let _ = model.add_input("image", input.clone().into_dyn(), i);
+        model
+            .add_input("image", input.clone().into_dyn(), i)
+            .unwrap();
     }
 
     let output = model.predict().unwrap();
     for output in output.outputs {
         for (_out, v) in output {
-            let _output: Array<f32, _> = v.extract_to_tensor();
+            let _output: Array<f32, _> = v.try_extract_to_tensor().unwrap();
         }
     }
 }

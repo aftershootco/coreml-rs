@@ -10,7 +10,8 @@ only system frameworks.
 
 ### Requirements
 
-- macOS 13 or newer (the CoreML features this crate uses, such as `MLModelAsset`, require it).
+- macOS 13 or newer for standard loading and async compilation (`compileModelAtURL:completionHandler:`).
+- macOS 15 or newer for in-memory `.mlpackage` loading (`from_package` / `from_package_dir`).
 - The macOS SDK with the CoreML framework.
 
 > Earlier versions linked a Swift static library and required `libswift_Concurrency.dylib` (and, on Intel, a
@@ -31,7 +32,8 @@ The primary goal is to enable Rust developers to utilize Core ML models within t
 
 - **Model Loading**: Load Core ML models into Rust applications, either from disk or from an in-memory buffer.
 - **Inference**: Perform inference using loaded models, with caller-owned output buffers (zero copy).
-- **Data Handling**: `f32`, `f16` (as `u16`), and `i32` tensor inputs; `f32` and `f16` outputs.
+- **Data Handling**: Single-prediction `f32`, `f16` (via `half::f16`), and `i32` tensor inputs with `f32` and `f16` outputs. Batch prediction is currently `f32`-only.
+- **Compute Units**: `Cpu`, `CpuAndGpu` (default), `CpuAndANE`, and `All`.
 
 ## Installation
 
@@ -56,21 +58,22 @@ pub fn main() {
 
     let model_options = CoreMLModelOptions {
         compute_platform: ComputePlatform::CpuAndANE,
-        ..Default::default()
     };
 
-    let mut model = CoreMLModelWithState::from_buf(file, model_options);
+    let mut model = CoreMLModelWithState::from_buf(file, model_options)
+        .load()
+        .unwrap();
 
     let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
     input.fill(1.0f32);
 
-    let Ok(_) = model.add_input("image", input.into_dyn()) else {
-        panic!("failed to add input feature, `image` to the model");
-    };
+    model
+        .add_input("image", input.into_dyn())
+        .expect("failed to add input feature `image` to the model");
 
     let output = model.predict().unwrap();
     for (_name, value) in output.outputs {
-        let _output: Array<f32, _> = value.extract_to_tensor();
+        let _output: Array<f32, _> = value.try_extract_to_tensor().unwrap();
     }
 
     // Use output as needed
@@ -79,8 +82,21 @@ pub fn main() {
 
 `CoreMLModelWithState::new` accepts a `.mlmodel`/`.mlpackage` that is compiled on load, and
 `CoreMLModelWithState::new_compiled` accepts an already compiled `.mlmodelc`. Use
-`CoreMLModelWithState::compile_to(package, dest)` to compile once into a permanent location and load it
-later with `new_compiled`.
+`CoreMLModelWithState::compile_to(package, dest)` to export an unencrypted compiled artifact for
+development. Use an Xcode-encrypted artifact when shipping a confidential model.
+
+### Loading Apple-encrypted models
+
+Pass the encrypted `.mlmodelc` directory to `CoreMLModelWithState::new_compiled`
+or `CoreMLBatchModelWithState::new_compiled`, then call `load()`. Core ML handles
+decryption and any key retrieval for the authorized host app. The crate passes the
+compiled URL directly to Core ML and waits for the result. The directory stays caller-owned
+through unload and reload. An unsuccessful load returns the Core ML error domain,
+code, and description along with the unloaded model so the caller can retry.
+
+Use Xcode to produce the encrypted compiled model. Use a host app signed and
+provisioned for that model's key.
+[Apple's Core ML model encryption documentation](https://developer.apple.com/documentation/coreml/encrypting-a-model-in-your-app?language=objc)
 
 ### Batch Inference
 
@@ -95,94 +111,43 @@ pub fn main() {
 
     let model_options = CoreMLModelOptions {
         compute_platform: ComputePlatform::CpuAndANE,
-        ..Default::default()
     };
 
-    let mut model = CoreMLBatchModelWithState::from_buf(file, model_options);
+    let mut model = CoreMLBatchModelWithState::from_buf(file, model_options)
+        .load()
+        .unwrap();
 
     let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
     input.fill(1.0f32);
 
     // Add one input per batch element.
     for index in 0..10 {
-        let _ = model.add_input("image", input.clone().into_dyn(), index);
+        model
+            .add_input("image", input.clone().into_dyn(), index)
+            .unwrap();
     }
 
     let output = model.predict().unwrap();
     for element in output.outputs {
         for (_name, value) in element {
-            let _output: Array<f32, _> = value.extract_to_tensor();
+            let _output: Array<f32, _> = value.try_extract_to_tensor().unwrap();
         }
     }
 }
 ```
 
-### Loading from a Zip Archive
+### Loading from a ZIP archive
 
-Load a model from a zip archive containing an `.mlpackage`:
-
-```rust
-use coreml_rs::{ComputePlatform, CoreMLModelOptions, CoreMLModelWithState};
-use ndarray::{Array, Array4};
-use std::path::PathBuf;
-
-fn unzip_to_path_from_hash(buf: &[u8]) -> Option<PathBuf> {
-    fn get_cache_filename(model_buffer: &[u8]) -> String {
-        use sha2::Digest;
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(model_buffer);
-        let hash = hasher.finalize();
-        format!("{:x}.mlpackage", hash)
-    }
-    let name = get_cache_filename(buf);
-
-    let path = PathBuf::from("/tmp/coreml-aftershoot/");
-    let path = path.join(name);
-    _ = std::fs::remove_dir_all(&path);
-    _ = std::fs::remove_file(&path);
-
-    let mut res = zip::ZipArchive::new(std::io::Cursor::new(buf)).ok()?;
-    res.extract(&path).ok()?;
-
-    let m = path.join("model.mlpackage");
-    if m.exists() {
-        Some(m)
-    } else {
-        None
-    }
-}
-
-pub fn main() {
-    let buf = std::fs::read("./demo/model_2.zip").unwrap();
-
-    let model_path = unzip_to_path_from_hash(&buf).unwrap();
-
-    let model_options = CoreMLModelOptions {
-        compute_platform: ComputePlatform::CpuAndANE,
-        ..Default::default()
-    };
-
-    let mut model = CoreMLModelWithState::new(model_path, model_options).load().unwrap();
-
-    let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
-    input.fill(1.0f32);
-
-    let Ok(_) = model.add_input("image", input.into_dyn()) else {
-        panic!("failed to add input feature, `image` to the model");
-    };
-
-    let output = model.predict().unwrap();
-    for (_name, value) in output.outputs {
-        let _output: Array<f32, _> = value.extract_to_tensor();
-    }
-
-    // Use output as needed
-}
-```
+The [ZIP example](examples/zip.rs) reads the model specification and weight blobs
+from the archive in memory and passes them to `CoreMLModelWithState::from_package`.
+It expects a standard `model.mlpackage` layout and requires macOS 15 or newer.
 
 ### Memory Management
 
-Unload and reload models to manage memory usage:
+Unload and reload models to manage memory usage. For models loaded from a buffer,
+`unload()` releases the native model and keeps its original source bytes in memory.
+Replace calls to the removed `unload_to_disk()` with `unload()` and omit
+`cache_dir` from `CoreMLModelOptions`.
 
 ```rust
 use coreml_rs::{ComputePlatform, CoreMLModelOptions, CoreMLModelWithState};
@@ -193,38 +158,60 @@ pub fn main() {
 
     let model_options = CoreMLModelOptions {
         compute_platform: ComputePlatform::CpuAndANE,
-        ..Default::default()
     };
 
-    let mut model = CoreMLModelWithState::from_buf(file, model_options);
+    let mut model = CoreMLModelWithState::from_buf(file, model_options)
+        .load()
+        .unwrap();
 
     let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
     input.fill(1.0f32);
 
-    let Ok(_) = model.add_input("image", input.clone().into_dyn()) else {
-        panic!("failed to add input feature, `image` to the model");
-    };
+    model
+        .add_input("image", input.clone().into_dyn())
+        .expect("failed to add input feature `image` to the model");
 
-    let _ = model.predict();
+    let _ = model.predict().unwrap();
 
     // Unload model to free memory
     let unloaded_model = model.unload().unwrap();
 
-    // Later, reload the model (from the compiled cache, without recompiling)
+    // Later, reload the model (recreates the asset and recompiles from the retained specification bytes)
     let mut model = unloaded_model.load().unwrap();
 
     // Add input again and predict
-    let Ok(_) = model.add_input("image", input.into_dyn()) else {
-        panic!("failed to add input feature, `image` to the model");
-    };
+    model
+        .add_input("image", input.into_dyn())
+        .expect("failed to add input feature `image` to the model");
 
-    let _ = model.predict();
+    let _ = model.predict().unwrap();
 
     // Use output as needed
 }
 ```
 
 **Note**: These examples assume specific model inputs/outputs. Adjust based on your model's specifications.
+
+## Testing encrypted model loading
+
+The opt-in regression test compares f32 predictions before and after a reload and
+checks that the compiled model directory and its file contents stay intact.
+Set the following environment variables with your model and known-good test data.
+
+- `COREML_ENCRYPTED_MODEL` points to the encrypted `.mlmodelc` directory.
+- `COREML_INPUT_DIR` contains one little-endian f32 file per input tensor.
+- `COREML_BASELINE_DIR` contains one little-endian f32 file per expected output tensor.
+
+Name each tensor file `<feature-name>.f32` and replace any `/` in the feature name
+with `_`. The test uses a per-value tolerance of `0.001 + 0.001 * abs(expected)`.
+
+Build the test with `cargo test --test load --no-run`. Sign the emitted executable
+with the identity and any entitlements or provisioning required for the model.
+Then run the signed executable directly.
+
+```sh
+"$TEST_EXECUTABLE" --ignored --exact encrypted_model_matches_external_baselines_after_reload
+```
 
 ## Contributing
 

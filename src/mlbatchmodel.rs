@@ -1,20 +1,18 @@
 use crate::{
-    ffi::MLBatchModelOutput,
     ffi::{
-        modelWithAssetsBatch, modelWithPackageBatch, modelWithPathBatch, BatchModel, InputShape,
+        modelWithAssetsBatch, modelWithPackageBatch, model_with_path_batch, BatchModel,
+        MLBatchModelOutput, ShapeConstraintSpec,
     },
     mlarray::MLArray,
-    mlmodel::{read_package, CoreMLError, CoreMLModelInfo, CoreMLModelLoader, OutputSpec},
+    mlmodel::{
+        into_contiguous_vec, read_package, stable_compiled_path, validate_input_shape, CoreMLError,
+        CoreMLModelInfo, CoreMLModelLoader, OutputSpec,
+    },
     CoreMLModelOptions,
 };
-use flate2::Compression;
 use ndarray::Array;
-use std::{
-    collections::HashMap,
-    io::{Read, Write},
-    path::{Path, PathBuf},
-};
-use tempfile::NamedTempFile;
+use objc2_core_ml::MLMultiArrayDataType;
+use std::{collections::HashMap, path::Path};
 
 pub use crate::ffi::MLModelOutput;
 
@@ -33,10 +31,13 @@ impl CoreMLBatchModelWithState {
             CoreMLModelLoader::ModelPath(path.as_ref().to_path_buf()),
         )
     }
+
+    /// Loads a caller-owned `.mlmodelc` for batch prediction. For encrypted
+    /// models, Core ML obtains the decryption key as it does for single models.
     pub fn new_compiled(path: impl AsRef<Path>, opts: CoreMLModelOptions) -> Self {
         Self::Unloaded(
             CoreMLModelInfo { opts },
-            CoreMLModelLoader::CompiledPath(path.as_ref().to_path_buf()),
+            CoreMLModelLoader::CompiledPath(stable_compiled_path(path.as_ref())),
         )
     }
 
@@ -72,167 +73,47 @@ impl CoreMLBatchModelWithState {
         let Self::Unloaded(info, loader) = self else {
             return Ok(self);
         };
-        match loader {
+        let mut coreml_model = match &loader {
             CoreMLModelLoader::ModelPath(path_buf) => {
-                let mut coreml_model = CoreMLBatchModel::load_from_path(
-                    path_buf.display().to_string(),
-                    info.clone(),
-                    false,
-                );
-                coreml_model.model.load();
-                let loader = CoreMLModelLoader::ModelPath(path_buf);
-                if coreml_model.model.failed() {
-                    return Err(CoreMLError::FailedToLoadBatchStatic(
-                        "Failed to load model; likely not a CoreML model file",
-                        Self::Unloaded(info, loader),
-                    ));
-                }
-                Ok(Self::Loaded(coreml_model, info, loader))
+                CoreMLBatchModel::load_from_path_ref(path_buf, info.clone(), false)
             }
             CoreMLModelLoader::CompiledPath(path_buf) => {
-                let mut coreml_model = CoreMLBatchModel::load_from_path(
-                    path_buf.display().to_string(),
-                    info.clone(),
-                    true,
-                );
-                coreml_model.model.load();
-                let loader = CoreMLModelLoader::CompiledPath(path_buf);
-                if coreml_model.model.failed() {
-                    return Err(CoreMLError::FailedToLoadBatchStatic(
-                        "Failed to load model; likely not a CoreML model file",
-                        Self::Unloaded(info, loader),
-                    ));
-                }
-                Ok(Self::Loaded(coreml_model, info, loader))
+                CoreMLBatchModel::load_from_path_ref(path_buf, info.clone(), true)
             }
             CoreMLModelLoader::Buffer(vec) => {
-                let mut coreml_model = CoreMLBatchModel::load_buffer(vec.clone(), info.clone());
-                coreml_model.model.load();
-                if coreml_model.model.failed() {
-                    return Err(CoreMLError::FailedToLoadBatchStatic(
-                        "Failed to load model; likely not a CoreML mlmodel file",
-                        Self::Unloaded(info, CoreMLModelLoader::Buffer(vec)),
-                    ));
-                }
-                let loader = CoreMLModelLoader::Buffer(vec);
-                Ok(Self::Loaded(coreml_model, info, loader))
+                CoreMLBatchModel::load_buffer(vec.clone(), info.clone())
             }
             CoreMLModelLoader::Package { spec, blobs } => {
-                let mut coreml_model =
-                    CoreMLBatchModel::load_package(spec.clone(), blobs.clone(), info.clone());
-                coreml_model.model.load();
-                if coreml_model.model.failed() {
-                    return Err(CoreMLError::FailedToLoadBatchStatic(
-                        "Failed to load in-memory model package; needs macOS 15+ and every weight blob",
-                        Self::Unloaded(info, CoreMLModelLoader::Package { spec, blobs }),
-                    ));
-                }
-                Ok(Self::Loaded(
-                    coreml_model,
-                    info,
-                    CoreMLModelLoader::Package { spec, blobs },
-                ))
+                CoreMLBatchModel::load_package(spec.clone(), blobs.clone(), info.clone())
             }
-            CoreMLModelLoader::BufferToDisk(u) => {
-                match std::fs::File::open(&u)
-                    .map_err(CoreMLError::IoError)
-                    .and_then(|file| {
-                        let mut vec = vec![];
-                        _ = flate2::read::ZlibDecoder::new(file)
-                            .read_to_end(&mut vec)
-                            .map_err(CoreMLError::IoError)?;
-                        Ok(vec)
-                    }) {
-                    Ok(vec) => {
-                        let mut coreml_model = CoreMLBatchModel::load_buffer(vec, info.clone());
-                        coreml_model.model.load();
-                        let loader = CoreMLModelLoader::BufferToDisk(u);
-                        Ok(Self::Loaded(coreml_model, info, loader))
-                    }
-                    Err(err) => Err(CoreMLError::FailedToBatchLoad(
-                        format!("failed to load the model from cached buffer path: {err}"),
-                        CoreMLBatchModelWithState::Unloaded(
-                            info,
-                            CoreMLModelLoader::BufferToDisk(u),
-                        ),
-                    )),
-                }
-            }
+        };
+        if let Err(error) = coreml_model.model.try_load() {
+            return Err(CoreMLError::FailedToLoadBatchNative {
+                error,
+                model: Self::Unloaded(info, loader),
+            });
         }
+        Ok(Self::Loaded(coreml_model, info, loader))
     }
 
-    /// Might fail if system disk space too low(very unlikely)
+    /// Releases the native model and keeps source information for reload.
     pub fn unload(self) -> Result<Self, CoreMLError> {
         if let Self::Loaded(model, info, loader) = self {
-            Ok(Self::Unloaded(
-                info,
-                match loader {
-                    CoreMLModelLoader::Buffer(v) => {
-                        let mut temp_file = NamedTempFile::new().map_err(CoreMLError::IoError)?;
-                        temp_file.write_all(&v).map_err(CoreMLError::IoError)?;
-                        CoreMLModelLoader::Buffer(
-                            std::fs::read(temp_file.path()).map_err(CoreMLError::IoError)?,
-                        )
+            let next_loader = match loader {
+                // Mirror the single-model path: after a path load the model has
+                // a compiled copy, so reloading can skip compilation when it is
+                // still present on disk.
+                CoreMLModelLoader::ModelPath(path) => match model.model.compiled_path_buf() {
+                    Some(compiled) if compiled.exists() => {
+                        CoreMLModelLoader::CompiledPath(compiled.to_path_buf())
                     }
-                    // Mirror the single-model path: after a path load the model
-                    // has a compiled copy, so reloading can skip compilation.
-                    CoreMLModelLoader::ModelPath(path) => match model.model.compiled_path() {
-                        Some(compiled) => CoreMLModelLoader::CompiledPath(compiled.into()),
-                        None => CoreMLModelLoader::ModelPath(path),
-                    },
-                    loader => loader,
+                    _ => CoreMLModelLoader::ModelPath(path),
                 },
-            ))
+                loader => loader,
+            };
+            Ok(Self::Unloaded(info, next_loader))
         } else {
             Ok(self)
-        }
-    }
-
-    /// Unloads the model buffer to the disk, at cache_dir
-    pub fn unload_to_disk(self) -> Result<Self, CoreMLError> {
-        match self {
-            Self::Loaded(_, mut info, loader) | Self::Unloaded(mut info, loader) => {
-                let loader = {
-                    match loader {
-                        CoreMLModelLoader::Buffer(vec) => {
-                            if info.opts.cache_dir.as_os_str().is_empty() {
-                                info.opts.cache_dir = PathBuf::from(".");
-                            }
-                            if !info.opts.cache_dir.exists() {
-                                _ = std::fs::remove_dir_all(&info.opts.cache_dir);
-                                _ = std::fs::create_dir_all(&info.opts.cache_dir);
-                            }
-                            // pick the file specified, if it's a folder/dir append model_cache
-                            let m = if !info.opts.cache_dir.is_dir() {
-                                info.opts.cache_dir.clone()
-                            } else {
-                                info.opts.cache_dir.join("model_cache")
-                            };
-                            match std::fs::File::create(&m).map_err(CoreMLError::IoError).map(
-                                |file| {
-                                    flate2::write::ZlibEncoder::new(file, Compression::best())
-                                        .write_all(&vec)
-                                        .map_err(CoreMLError::IoError)
-                                },
-                            ) {
-                                Ok(_) => {}
-                                Err(err) => {
-                                    return Err(CoreMLError::FailedToBatchLoad(
-                                        format!("failed to load the model from the buffer: {err}"),
-                                        CoreMLBatchModelWithState::Unloaded(
-                                            info,
-                                            CoreMLModelLoader::Buffer(vec),
-                                        ),
-                                    ));
-                                }
-                            };
-                            CoreMLModelLoader::BufferToDisk(m)
-                        }
-                        loader => loader,
-                    }
-                };
-                Ok(Self::Unloaded(info, loader))
-            }
         }
     }
 
@@ -240,6 +121,26 @@ impl CoreMLBatchModelWithState {
         match self {
             CoreMLBatchModelWithState::Unloaded(_, _) => Err(CoreMLError::ModelNotLoaded),
             CoreMLBatchModelWithState::Loaded(core_mlmodel, _, _) => Ok(core_mlmodel.description()),
+        }
+    }
+
+    /// Returns the input names, shapes, and tensor type names in name order.
+    pub fn inputs_info(&self) -> Result<Vec<(String, Vec<usize>, String)>, CoreMLError> {
+        match self {
+            Self::Unloaded(_, _) => Err(CoreMLError::ModelNotLoaded),
+            Self::Loaded(model, _, _) => Ok(model.model.description().inputs_info()),
+        }
+    }
+
+    /// Returns the output names in alphabetical order.
+    pub fn output_names(&self) -> Result<Vec<String>, CoreMLError> {
+        match self {
+            Self::Unloaded(_, _) => Err(CoreMLError::ModelNotLoaded),
+            Self::Loaded(model, _, _) => {
+                let mut names = model.model.description().output_names();
+                names.sort_unstable();
+                Ok(names)
+            }
         }
     }
 
@@ -268,9 +169,8 @@ impl CoreMLBatchModelWithState {
 #[derive(Debug)]
 pub struct CoreMLBatchModel {
     model: BatchModel,
-    // save_path: Option<PathBuf>,
     outputs: HashMap<String, (&'static str, Vec<usize>)>,
-    input_shapes: HashMap<String, InputShape>,
+    input_constraints: HashMap<String, ShapeConstraintSpec>,
     output_specs: Vec<OutputSpec>,
     described: bool,
 }
@@ -285,12 +185,15 @@ impl std::fmt::Debug for BatchModel {
 
 impl CoreMLBatchModel {
     pub fn load_from_path(path: String, info: CoreMLModelInfo, compiled: bool) -> Self {
+        Self::load_from_path_ref(Path::new(&path), info, compiled)
+    }
+
+    pub(crate) fn load_from_path_ref(path: &Path, info: CoreMLModelInfo, compiled: bool) -> Self {
         Self {
-            model: modelWithPathBatch(path, info.opts.compute_platform, compiled)
+            model: model_with_path_batch(path, info.opts.compute_platform, compiled)
                 .with_function_name(info.opts.function_name),
-            // save_path: None,
             outputs: Default::default(),
-            input_shapes: Default::default(),
+            input_constraints: Default::default(),
             output_specs: Default::default(),
             described: false,
         }
@@ -300,16 +203,25 @@ impl CoreMLBatchModel {
         // `modelWithAssetsBatch` reconstructs the `Vec` from pointer, length and
         // capacity, so ensure the length is the capacity first.
         buf.shrink_to_fit();
+        let len = isize::try_from(buf.len()).unwrap_or(-1);
+        if len < 0 {
+            return Self {
+                model: unsafe {
+                    modelWithAssetsBatch(std::ptr::null_mut(), -1, info.opts.compute_platform)
+                },
+                outputs: Default::default(),
+                input_constraints: Default::default(),
+                output_specs: Default::default(),
+                described: false,
+            };
+        }
+        // SAFETY: `buf` was shrunk so capacity == length (if non-empty) and is
+        // immediately forgotten so `modelWithAssetsBatch` takes exclusive ownership.
         let coreml_model = Self {
-            model: modelWithAssetsBatch(
-                buf.as_mut_ptr(),
-                buf.len() as isize,
-                info.opts.compute_platform,
-            )
-            .with_function_name(info.opts.function_name),
-            // save_path: None,
+            model: unsafe { modelWithAssetsBatch(buf.as_mut_ptr(), len, info.opts.compute_platform) }
+                .with_function_name(info.opts.function_name),
             outputs: Default::default(),
-            input_shapes: Default::default(),
+            input_constraints: Default::default(),
             output_specs: Default::default(),
             described: false,
         };
@@ -325,9 +237,8 @@ impl CoreMLBatchModel {
         Self {
             model: modelWithPackageBatch(spec, blobs, info.opts.compute_platform)
                 .with_function_name(info.opts.function_name),
-            // save_path: None,
             outputs: Default::default(),
-            input_shapes: Default::default(),
+            input_constraints: Default::default(),
             output_specs: Default::default(),
             described: false,
         }
@@ -340,14 +251,7 @@ impl CoreMLBatchModel {
             return;
         }
         let description = self.model.description();
-        self.input_shapes = description
-            .input_names()
-            .into_iter()
-            .filter_map(|name| {
-                let shape = description.input_shape_constraint(&name)?;
-                Some((name, shape))
-            })
-            .collect();
+        self.input_constraints = description.input_shape_constraints();
         self.output_specs = description
             .output_names()
             .into_iter()
@@ -355,10 +259,19 @@ impl CoreMLBatchModel {
                 let dtype = match description.output_type(name.clone()).as_str() {
                     "f32" => "f32",
                     "f16" => "f16",
+                    "i32" => "i32",
+                    "i8" => "i8",
+                    "f64" => "f64",
                     _ => "",
                 };
                 let shape = description.output_shape(name.clone());
-                OutputSpec { name, dtype, shape }
+                let allows_backing = description.output_allows_backing(&name);
+                OutputSpec {
+                    name,
+                    dtype,
+                    shape,
+                    allows_backing,
+                }
             })
             .collect();
         self.described = true;
@@ -370,49 +283,28 @@ impl CoreMLBatchModel {
         input: impl Into<MLArray>,
         idx: isize,
     ) -> Result<(), CoreMLError> {
-        // route input correctly
         let input: MLArray = input.into();
         let name = tag.as_ref().to_string();
         let shape: Vec<usize> = input.shape().to_vec();
         self.ensure_described();
-        let Some(allowed) = self.input_shapes.get(&name) else {
-            return Err(CoreMLError::BadInputShape(format!(
-                "Input feature name '{name}' not expected!"
-            )));
-        };
-        if !allowed.accepts(&shape) {
-            return Err(CoreMLError::BadInputShape(format!(
-                "expected shape {allowed:?} found {shape:?}"
-            )));
-        }
-        match input {
+        validate_input_shape(&self.input_constraints, &name, &shape)?;
+        let result = match input {
             MLArray::Float32Array(array_base) => {
-                let (mut data, offset) = array_base.into_raw_vec_and_offset();
-                assert!(
-                    matches!(offset, Some(0) | None),
-                    "array base offset is not zero; bad aligned input"
-                );
-                if !self
-                    .model
-                    .bindInputF32(shape, name, data.as_mut_ptr(), data.capacity(), idx)
-                {
-                    return Err(CoreMLError::UnknownErrorStatic(
-                        "failed to bind input to model",
-                    ));
-                }
-                std::mem::forget(data);
+                let data = into_contiguous_vec(array_base);
+                self.model
+                    .bind_input_vec(shape, name, data, MLMultiArrayDataType::Float32, idx)
             }
-            _ => {
-                return Err(CoreMLError::UnknownErrorStatic(
-                    "failed to bind input to model",
-                ));
-            }
-        }
-        Ok(())
+            other => Err(format!(
+                "unsupported batch input array type '{}' (expected f32)",
+                other.dtype_name()
+            )),
+        };
+        result.map_err(CoreMLError::UnknownError)
     }
 
     pub fn predict(&mut self) -> Result<MLBatchModelOutput, CoreMLError> {
         self.ensure_described();
+        self.outputs.clear();
         for spec in &self.output_specs {
             match spec.dtype {
                 "f32" => {
@@ -420,35 +312,44 @@ impl CoreMLBatchModel {
                         .insert(spec.name.clone(), ("f32", spec.shape.clone()));
                 }
                 _ => {
+                    self.model.clear_inputs();
+                    self.outputs.clear();
                     return Err(CoreMLError::UnknownErrorStatic(
                         "non-f32 output types are not supported (yet)!",
-                    ))
+                    ));
                 }
             }
         }
 
         let output = self.model.predict();
+        self.outputs.clear();
         if let Some(err) = output.getError() {
             return Err(CoreMLError::UnknownError(err));
         }
-        let mut outputs = Vec::with_capacity(output.count().max(0) as usize);
-        for index in 0..output.count() {
+        let count = output.count();
+        if count < 0 {
+            return Err(CoreMLError::UnknownError(format!(
+                "Core ML returned negative batch output count: {count}"
+            )));
+        }
+        let mut outputs = Vec::with_capacity(count as usize);
+        for index in 0..count {
             let mut prediction = output.for_idx(index);
-            let mut values = HashMap::with_capacity(self.outputs.len());
-            for (key, (ty, shape)) in &self.outputs {
-                if *ty != "f32" {
-                    eprintln!(
-                        "warning: non-f32 types aren't supported, and will be skipped in the output"
-                    );
-                    continue;
-                }
-                let actual_shape = prediction
-                    .output_shape(key)
-                    .unwrap_or_else(|| shape.clone());
-                let out = prediction.outputF32(key.clone());
-                if let Ok(array) = Array::from_shape_vec(actual_shape, out) {
-                    values.insert(key.clone(), array.into());
-                }
+            if let Some(err) = prediction.getError() {
+                return Err(CoreMLError::UnknownError(err));
+            }
+            let mut values = HashMap::with_capacity(self.output_specs.len());
+            for spec in &self.output_specs {
+                let (shape, out) = prediction
+                    .take_output_f32(&spec.name)
+                    .map_err(CoreMLError::UnknownError)?;
+                let array = Array::from_shape_vec(shape, out).map_err(|err| {
+                    CoreMLError::UnknownError(format!(
+                        "batch output '{}' at index {index} shape mismatch: {err}",
+                        spec.name
+                    ))
+                })?;
+                values.insert(spec.name.clone(), array.into());
             }
             outputs.push(values);
         }

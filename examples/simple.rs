@@ -6,23 +6,22 @@ pub fn main() {
 
     let model_options = CoreMLModelOptions {
         compute_platform: ComputePlatform::CpuAndANE,
-        ..Default::default()
     };
 
-    let mut model = CoreMLModelWithState::from_buf(file, model_options);
+    let mut model = CoreMLModelWithState::from_buf(file, model_options)
+        .load()
+        .unwrap();
 
     let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
     input.fill(1.0f32);
 
-    let Ok(_) = model.add_input("image", input.into_dyn()) else {
-        panic!("failed to add input feature, `image` to the model");
-    };
+    model
+        .add_input("image", input.into_dyn())
+        .expect("failed to add input feature `image` to the model");
 
-    let output = model.predict();
-
-    let v = output.unwrap();
-    for (_out, v) in v.outputs {
-        let _output: Array<f32, _> = v.extract_to_tensor();
+    let output = model.predict().unwrap();
+    for (_out, v) in output.outputs {
+        let _output: Array<f32, _> = v.try_extract_to_tensor().unwrap();
     }
 
     // Use output as needed

@@ -3,6 +3,9 @@
 // large-error lint does not apply here.
 #![allow(clippy::result_large_err)]
 
+#[cfg(not(target_os = "macos"))]
+compile_error!("coreml-rs only supports macOS");
+
 pub mod ffi;
 pub mod mlarray;
 pub mod mlbatchmodel;

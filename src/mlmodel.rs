@@ -1,16 +1,18 @@
 use crate::{
-    ffi::{modelWithAssets, modelWithPackage, modelWithPath, ComputePlatform, InputShape, Model},
+    ffi::{
+        compile_model_to_path, modelWithAssets, modelWithPackage, model_with_path, ComputePlatform,
+        Model, ShapeConstraintSpec,
+    },
     mlarray::MLArray,
     mlbatchmodel::CoreMLBatchModelWithState,
 };
-use flate2::Compression;
-use ndarray::Array;
+use ndarray::{Array, Dim, IxDynImpl};
+use objc2_core_ml::MLMultiArrayDataType;
 use std::{
     collections::HashMap,
-    io::{Read, Write},
-    path::{Path, PathBuf},
+    fmt,
+    path::{Component, Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
 pub use crate::ffi::MLModelOutput;
 
@@ -19,12 +21,10 @@ use thiserror::Error;
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum CoreMLError {
-    #[error("CoreML Cache IoError: {0}")]
+    #[error("CoreML I/O error: {0}")]
     IoError(std::io::Error),
     #[error("BadInputShape: {0}")]
     BadInputShape(String),
-    // #[error("Lz4 Decompression Error: {0}")]
-    // Lz4DecompressError(DecompressError),
     #[error("UnknownError: {0}")]
     UnknownError(String),
     #[error("UnknownError: {0}")]
@@ -39,18 +39,86 @@ pub enum CoreMLError {
     FailedToLoadBatchStatic(&'static str, CoreMLBatchModelWithState),
     #[error("FailedToLoadBatch: coreml model couldn't be loaded: {0}")]
     FailedToBatchLoad(String, CoreMLBatchModelWithState),
+    #[error("Failed to load Core ML model: {error}")]
+    FailedToLoadNative {
+        #[source]
+        error: NativeCoreMLError,
+        model: CoreMLModelWithState,
+    },
+    #[error("Failed to load Core ML batch model: {error}")]
+    FailedToLoadBatchNative {
+        #[source]
+        error: NativeCoreMLError,
+        model: CoreMLBatchModelWithState,
+    },
 }
+
+/// Core ML diagnostics captured from `NSError`.
+#[derive(Debug, Clone)]
+pub struct NativeCoreMLError {
+    pub domain: String,
+    pub code: i64,
+    pub description: String,
+    pub failure_reason: Option<String>,
+    pub recovery_suggestion: Option<String>,
+    pub debug_description: Option<String>,
+    pub underlying_errors: Vec<NativeCoreMLError>,
+}
+
+impl NativeCoreMLError {
+    pub(crate) fn bridge(description: &str) -> Self {
+        Self {
+            domain: "coreml-rs".into(),
+            code: -1,
+            description: description.into(),
+            failure_reason: None,
+            recovery_suggestion: None,
+            debug_description: None,
+            underlying_errors: Vec::new(),
+        }
+    }
+
+    fn fmt_with_chain(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({}): {}", self.domain, self.code, self.description)?;
+        if let Some(reason) = &self.failure_reason {
+            write!(f, " [reason: {reason}]")?;
+        }
+        if let Some(suggestion) = &self.recovery_suggestion {
+            write!(f, " [recovery: {suggestion}]")?;
+        }
+        if let Some(debug) = &self.debug_description {
+            write!(f, " [debug: {debug}]")?;
+        }
+        if !self.underlying_errors.is_empty() {
+            write!(f, "; caused by: ")?;
+            for (index, underlying) in self.underlying_errors.iter().enumerate() {
+                if index > 0 {
+                    write!(f, " | ")?;
+                }
+                underlying.fmt_with_chain(f)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for NativeCoreMLError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_chain(f)
+    }
+}
+
+impl std::error::Error for NativeCoreMLError {}
 
 #[derive(Default, Clone)]
 pub struct CoreMLModelOptions {
     pub compute_platform: ComputePlatform,
-    pub cache_dir: PathBuf,
     pub function_name: Option<String>,
     pub disable_output_backing: bool,
 }
 
-impl std::fmt::Debug for CoreMLModelOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for CoreMLModelOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CoreMLModelOptions")
             .field(
                 "compute_platform",
@@ -67,21 +135,34 @@ impl std::fmt::Debug for CoreMLModelOptions {
     }
 }
 
-#[derive(Debug)]
 pub enum CoreMLModelLoader {
     /// Model to be loaded from the given path
     ModelPath(PathBuf),
     /// Model cache built and stored at path, to be used for faster reload
     CompiledPath(PathBuf),
-    /// Model with buffer to manage the buffer locally
+    /// In-memory model specification retained for reload.
     Buffer(Vec<u8>),
-    BufferToDisk(PathBuf),
     /// In-memory `.mlpackage`: the model specification plus its weight blobs,
     /// keyed by the file reference used in the spec (`weights/weight.bin`).
     Package {
         spec: Vec<u8>,
         blobs: Vec<(String, Vec<u8>)>,
     },
+}
+
+impl fmt::Debug for CoreMLModelLoader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ModelPath(path) => f.debug_tuple("ModelPath").field(path).finish(),
+            Self::CompiledPath(path) => f.debug_tuple("CompiledPath").field(path).finish(),
+            Self::Buffer(bytes) => f.debug_struct("Buffer").field("len", &bytes.len()).finish(),
+            Self::Package { spec, blobs } => f
+                .debug_struct("Package")
+                .field("spec_len", &spec.len())
+                .field("blob_count", &blobs.len())
+                .finish(),
+        }
+    }
 }
 
 // The `Loaded` variant carries the whole live model; boxing it would change the
@@ -100,10 +181,13 @@ impl CoreMLModelWithState {
             CoreMLModelLoader::ModelPath(path.as_ref().to_path_buf()),
         )
     }
+
+    /// Loads a caller-owned `.mlmodelc`, including an Apple-encrypted model
+    /// when Core ML can obtain the decryption key for the host app.
     pub fn new_compiled(path: impl AsRef<Path>, opts: CoreMLModelOptions) -> Self {
         Self::Unloaded(
             CoreMLModelInfo { opts },
-            CoreMLModelLoader::CompiledPath(path.as_ref().to_path_buf()),
+            CoreMLModelLoader::CompiledPath(stable_compiled_path(path.as_ref())),
         )
     }
 
@@ -141,187 +225,61 @@ impl CoreMLModelWithState {
         Ok(Self::from_package(spec, blobs, opts))
     }
 
-    /// Compiles the model package at `package` into a `.mlmodelc` at `dest`, replacing
-    /// whatever is there. Unlike [`Self::new`] (which compiles into a system temp dir on
-    /// every load), the result persists, so callers can later use [`Self::new_compiled`]
-    /// and skip compilation entirely.
+    /// Exports an unencrypted `.mlmodelc` at `dest`, replacing any existing
+    /// artifact. Callers can load the result with [`Self::new_compiled`].
+    /// Use an Xcode-encrypted artifact when distributing a confidential model.
     pub fn compile_to(
         package: impl AsRef<Path>,
         dest: impl AsRef<Path>,
     ) -> Result<(), CoreMLError> {
-        match crate::ffi::compileModelTo(
-            package.as_ref().display().to_string(),
-            dest.as_ref().display().to_string(),
-        ) {
-            None => Ok(()),
-            Some(err) => Err(CoreMLError::UnknownError(format!(
+        compile_model_to_path(package.as_ref(), dest.as_ref()).map_err(|err| {
+            CoreMLError::UnknownError(format!(
                 "failed to compile model to {}: {err}",
                 dest.as_ref().display()
-            ))),
-        }
+            ))
+        })
     }
 
     pub fn load(self) -> Result<Self, CoreMLError> {
         let Self::Unloaded(info, loader) = self else {
             return Ok(self);
         };
-        match loader {
+        let mut coreml_model = match &loader {
             CoreMLModelLoader::ModelPath(path_buf) => {
-                let mut coreml_model = CoreMLModel::load_from_path(
-                    path_buf.display().to_string(),
-                    info.clone(),
-                    false,
-                );
-                if !coreml_model.model.load() {
-                    return Err(CoreMLError::FailedToLoadStatic(
-                        "Failed to load model; model path not valid",
-                        Self::Unloaded(info, CoreMLModelLoader::ModelPath(path_buf)),
-                    ));
-                }
-                Ok(Self::Loaded(
-                    coreml_model,
-                    info,
-                    CoreMLModelLoader::ModelPath(path_buf),
-                ))
+                CoreMLModel::load_from_path_ref(path_buf, info.clone(), false)
             }
             CoreMLModelLoader::CompiledPath(path_buf) => {
-                let mut coreml_model =
-                    CoreMLModel::load_from_path(path_buf.display().to_string(), info.clone(), true);
-                if !coreml_model.model.load() {
-                    return Err(CoreMLError::FailedToLoadStatic(
-                        "Failed to load model; compiled model cache got purged",
-                        Self::Unloaded(info, CoreMLModelLoader::CompiledPath(path_buf)),
-                    ));
-                }
-                Ok(Self::Loaded(
-                    coreml_model,
-                    info,
-                    CoreMLModelLoader::CompiledPath(path_buf),
-                ))
+                CoreMLModel::load_from_path_ref(path_buf, info.clone(), true)
             }
-            CoreMLModelLoader::Buffer(vec) => {
-                let mut coreml_model = CoreMLModel::load_buffer(vec.clone(), info.clone());
-                coreml_model.model.load();
-                if coreml_model.model.failed() {
-                    return Err(CoreMLError::FailedToLoadStatic(
-                        "Failed to load model; likely not a CoreML mlmodel file",
-                        Self::Unloaded(info, CoreMLModelLoader::Buffer(vec)),
-                    ));
-                }
-                let loader = CoreMLModelLoader::Buffer(vec);
-                Ok(Self::Loaded(coreml_model, info, loader))
-            }
+            CoreMLModelLoader::Buffer(vec) => CoreMLModel::load_buffer(vec.clone(), info.clone()),
             CoreMLModelLoader::Package { spec, blobs } => {
-                let mut coreml_model =
-                    CoreMLModel::load_package(spec.clone(), blobs.clone(), info.clone());
-                coreml_model.model.load();
-                if coreml_model.model.failed() {
-                    return Err(CoreMLError::FailedToLoadStatic(
-                        "Failed to load in-memory model package; needs macOS 15+ and every weight blob",
-                        Self::Unloaded(info, CoreMLModelLoader::Package { spec, blobs }),
-                    ));
-                }
-                Ok(Self::Loaded(
-                    coreml_model,
-                    info,
-                    CoreMLModelLoader::Package { spec, blobs },
-                ))
+                CoreMLModel::load_package(spec.clone(), blobs.clone(), info.clone())
             }
-            CoreMLModelLoader::BufferToDisk(u) => {
-                match std::fs::File::open(&u)
-                    .map_err(CoreMLError::IoError)
-                    .and_then(|file| {
-                        let mut vec = vec![];
-                        _ = flate2::read::ZlibDecoder::new(file)
-                            .read_to_end(&mut vec)
-                            .map_err(CoreMLError::IoError)?;
-                        Ok(vec)
-                    }) {
-                    Ok(vec) => {
-                        let mut coreml_model = CoreMLModel::load_buffer(vec, info.clone());
-                        coreml_model.model.load();
-                        let loader = CoreMLModelLoader::BufferToDisk(u);
-                        Ok(Self::Loaded(coreml_model, info, loader))
-                    }
-                    Err(err) => Err(CoreMLError::FailedToLoad(
-                        format!("failed to load the model from cached buffer path: {err}"),
-                        CoreMLModelWithState::Unloaded(info, CoreMLModelLoader::BufferToDisk(u)),
-                    )),
-                }
-            }
+        };
+        if let Err(error) = coreml_model.model.try_load() {
+            return Err(CoreMLError::FailedToLoadNative {
+                error,
+                model: Self::Unloaded(info, loader),
+            });
         }
+        Ok(Self::Loaded(coreml_model, info, loader))
     }
 
-    /// Might fail irrecoverably if the system is too low on disk space(very unlikely)
+    /// Releases the native model and keeps source information for reload.
     pub fn unload(self) -> Result<Self, CoreMLError> {
         if let Self::Loaded(model, info, loader) = self {
-            Ok(Self::Unloaded(
-                info,
-                match loader {
-                    CoreMLModelLoader::Buffer(v) => {
-                        let mut temp_file = NamedTempFile::new().map_err(CoreMLError::IoError)?;
-                        temp_file.write_all(&v).map_err(CoreMLError::IoError)?;
-                        let res = std::fs::read(temp_file.path()).map_err(CoreMLError::IoError)?;
-                        CoreMLModelLoader::Buffer(res)
+            let next_loader = match loader {
+                CoreMLModelLoader::ModelPath(path) => match model.model.compiled_path_buf() {
+                    Some(compiled) if compiled.exists() => {
+                        CoreMLModelLoader::CompiledPath(compiled.to_path_buf())
                     }
-                    CoreMLModelLoader::ModelPath(_) => {
-                        // if the model is loaded from modelPath it has to have compiled path
-                        let path = model.model.compiled_path().unwrap();
-                        CoreMLModelLoader::CompiledPath(path.into())
-                    }
-                    x => x,
+                    _ => CoreMLModelLoader::ModelPath(path),
                 },
-            ))
+                other => other,
+            };
+            Ok(Self::Unloaded(info, next_loader))
         } else {
             Ok(self)
-        }
-    }
-
-    /// Unloads the model buffer to the disk, at cache_dir
-    pub fn unload_to_disk(self) -> Result<Self, CoreMLError> {
-        match self {
-            Self::Loaded(_, mut info, loader) | Self::Unloaded(mut info, loader) => {
-                let loader = {
-                    match loader {
-                        CoreMLModelLoader::Buffer(vec) => {
-                            if info.opts.cache_dir.as_os_str().is_empty() {
-                                info.opts.cache_dir = PathBuf::from(".");
-                            }
-                            if !info.opts.cache_dir.exists() {
-                                _ = std::fs::remove_dir_all(&info.opts.cache_dir);
-                                _ = std::fs::create_dir_all(&info.opts.cache_dir);
-                            }
-                            // pick the file specified, if it's a folder/dir append model_cache
-                            let m = if !info.opts.cache_dir.is_dir() {
-                                info.opts.cache_dir.clone()
-                            } else {
-                                info.opts.cache_dir.join("model_cache")
-                            };
-                            match std::fs::File::create(&m).map_err(CoreMLError::IoError).map(
-                                |file| {
-                                    flate2::write::ZlibEncoder::new(file, Compression::best())
-                                        .write_all(&vec)
-                                        .map_err(CoreMLError::IoError)
-                                },
-                            ) {
-                                Ok(_) => {}
-                                Err(err) => {
-                                    return Err(CoreMLError::FailedToLoad(
-                                        format!("failed to load the model from the buffer: {err}"),
-                                        CoreMLModelWithState::Unloaded(
-                                            info,
-                                            CoreMLModelLoader::Buffer(vec),
-                                        ),
-                                    ));
-                                }
-                            };
-                            CoreMLModelLoader::BufferToDisk(m)
-                        }
-                        loader => loader,
-                    }
-                };
-                Ok(Self::Unloaded(info, loader))
-            }
         }
     }
 
@@ -341,6 +299,25 @@ impl CoreMLModelWithState {
         }
     }
 
+    /// Returns the input names, shapes, and tensor type names in name order.
+    pub fn inputs_info(&self) -> Result<Vec<(String, Vec<usize>, String)>, CoreMLError> {
+        match self {
+            Self::Unloaded(_, _) => Err(CoreMLError::ModelNotLoaded),
+            Self::Loaded(model, _, _) => Ok(model.model.description().inputs_info()),
+        }
+    }
+
+    /// Returns the output names in alphabetical order.
+    pub fn output_names(&self) -> Result<Vec<String>, CoreMLError> {
+        match self {
+            Self::Unloaded(_, _) => Err(CoreMLError::ModelNotLoaded),
+            Self::Loaded(model, _, _) => {
+                let mut names = model.model.description().output_names();
+                names.sort_unstable();
+                Ok(names)
+            }
+        }
+    }
     pub fn add_input(
         &mut self,
         tag: impl AsRef<str>,
@@ -373,33 +350,38 @@ pub(crate) struct OutputSpec {
     pub(crate) name: String,
     pub(crate) dtype: &'static str,
     pub(crate) shape: Vec<usize>,
+    pub(crate) allows_backing: bool,
 }
 
 #[derive(Debug)]
 pub struct CoreMLModel {
     model: Model,
     outputs: HashMap<String, (&'static str, Vec<usize>)>,
-    input_shapes: HashMap<String, InputShape>,
+    input_constraints: HashMap<String, ShapeConstraintSpec>,
     output_specs: Vec<OutputSpec>,
     described: bool,
 }
 
 unsafe impl Send for CoreMLModel {}
 
-impl std::fmt::Debug for Model {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Model {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Model").finish()
     }
 }
 
 impl CoreMLModel {
     pub fn load_from_path(path: String, info: CoreMLModelInfo, compiled: bool) -> Self {
+        Self::load_from_path_ref(Path::new(&path), info, compiled)
+    }
+
+    pub(crate) fn load_from_path_ref(path: &Path, info: CoreMLModelInfo, compiled: bool) -> Self {
         Self {
-            model: modelWithPath(path, info.opts.compute_platform, compiled)
+            model: model_with_path(path, info.opts.compute_platform, compiled)
                 .with_function_name(info.opts.function_name)
                 .with_disable_output_backing(info.opts.disable_output_backing),
             outputs: Default::default(),
-            input_shapes: Default::default(),
+            input_constraints: Default::default(),
             output_specs: Default::default(),
             described: false,
         }
@@ -409,16 +391,24 @@ impl CoreMLModel {
         // `modelWithAssets` reconstructs the `Vec` from the raw pointer, length
         // and capacity, so make sure the length *is* the capacity first.
         buf.shrink_to_fit();
+        let len = isize::try_from(buf.len()).unwrap_or(-1);
+        if len < 0 {
+            return Self {
+                model: unsafe { modelWithAssets(std::ptr::null_mut(), -1, info.opts.compute_platform) },
+                outputs: Default::default(),
+                input_constraints: Default::default(),
+                output_specs: Default::default(),
+                described: false,
+            };
+        }
+        // SAFETY: `buf` was shrunk so capacity == length (if non-empty) and is
+        // immediately forgotten so `modelWithAssets` takes exclusive ownership.
         let coreml_model = Self {
-            model: modelWithAssets(
-                buf.as_mut_ptr(),
-                buf.len() as isize,
-                info.opts.compute_platform,
-            )
-            .with_function_name(info.opts.function_name)
-            .with_disable_output_backing(info.opts.disable_output_backing),
+            model: unsafe { modelWithAssets(buf.as_mut_ptr(), len, info.opts.compute_platform) }
+                .with_function_name(info.opts.function_name)
+                .with_disable_output_backing(info.opts.disable_output_backing),
             outputs: Default::default(),
-            input_shapes: Default::default(),
+            input_constraints: Default::default(),
             output_specs: Default::default(),
             described: false,
         };
@@ -436,7 +426,7 @@ impl CoreMLModel {
                 .with_function_name(info.opts.function_name)
                 .with_disable_output_backing(info.opts.disable_output_backing),
             outputs: Default::default(),
-            input_shapes: Default::default(),
+            input_constraints: Default::default(),
             output_specs: Default::default(),
             described: false,
         }
@@ -450,14 +440,7 @@ impl CoreMLModel {
             return;
         }
         let description = self.model.description();
-        self.input_shapes = description
-            .input_names()
-            .into_iter()
-            .filter_map(|name| {
-                let shape = description.input_shape_constraint(&name)?;
-                Some((name, shape))
-            })
-            .collect();
+        self.input_constraints = description.input_shape_constraints();
         self.output_specs = description
             .output_names()
             .into_iter()
@@ -465,10 +448,19 @@ impl CoreMLModel {
                 let dtype = match description.output_type(name.clone()).as_str() {
                     "f32" => "f32",
                     "f16" => "f16",
+                    "i32" => "i32",
+                    "i8" => "i8",
+                    "f64" => "f64",
                     _ => "",
                 };
                 let shape = description.output_shape(name.clone());
-                OutputSpec { name, dtype, shape }
+                let allows_backing = description.output_allows_backing(&name);
+                OutputSpec {
+                    name,
+                    dtype,
+                    shape,
+                    allows_backing,
+                }
             })
             .collect();
         self.described = true;
@@ -479,103 +471,50 @@ impl CoreMLModel {
         tag: impl AsRef<str>,
         input: impl Into<MLArray>,
     ) -> Result<(), CoreMLError> {
-        // route input correctly
         let input: MLArray = input.into();
         let name = tag.as_ref().to_string();
         let shape: Vec<usize> = input.shape().to_vec();
         self.ensure_described();
-        let Some(allowed) = self.input_shapes.get(&name) else {
-            return Err(CoreMLError::BadInputShape(format!(
-                "Input feature name '{name}' not expected!"
-            )));
-        };
-        if !allowed.accepts(&shape) {
-            return Err(CoreMLError::BadInputShape(format!(
-                "expected shape {allowed:?} found {shape:?}"
-            )));
-        }
-        match input {
+        validate_input_shape(&self.input_constraints, &name, &shape)?;
+        let result = match input {
             MLArray::Float32Array(array_base) => {
-                let (mut data, offset) = array_base.into_raw_vec_and_offset();
-                assert!(
-                    matches!(offset, Some(0) | None),
-                    "array base offset is not zero; bad aligned input"
-                );
-                if !self
-                    .model
-                    .bindInputF32(shape, name, data.as_mut_ptr(), data.capacity())
-                {
-                    return Err(CoreMLError::UnknownErrorStatic(
-                        "failed to bind input to model",
-                    ));
-                }
-                std::mem::forget(data);
+                let data = into_contiguous_vec(array_base);
+                self.model
+                    .bind_input_vec(shape, name, data, MLMultiArrayDataType::Float32)
             }
             MLArray::Float16Array(array_base) => {
-                let (mut data, offset) = array_base.into_raw_vec_and_offset();
-                assert!(
-                    matches!(offset, Some(0) | None),
-                    "array base offset is not zero; bad aligned input"
-                );
-                if !self.model.bindInputU16(
-                    shape,
-                    name,
-                    data.as_mut_ptr() as *mut u16,
-                    data.capacity(),
-                ) {
-                    return Err(CoreMLError::UnknownErrorStatic(
-                        "failed to bind input to model",
-                    ));
-                }
-                std::mem::forget(data);
+                let data = into_contiguous_vec(array_base);
+                self.model
+                    .bind_input_vec(shape, name, data, MLMultiArrayDataType::Float16)
             }
             MLArray::Int32Array(array_base) => {
-                let (mut data, offset) = array_base.into_raw_vec_and_offset();
-                assert!(
-                    matches!(offset, Some(0) | None),
-                    "array base offset is not zero; bad aligned input"
-                );
-                if !self
-                    .model
-                    .bindInputI32(shape, name, data.as_mut_ptr(), data.capacity())
-                {
-                    return Err(CoreMLError::UnknownErrorStatic(
-                        "failed to bind input to model",
-                    ));
-                }
-                std::mem::forget(data);
+                let data = into_contiguous_vec(array_base);
+                self.model
+                    .bind_input_vec(shape, name, data, MLMultiArrayDataType::Int32)
             }
-            _ => {
-                return Err(CoreMLError::UnknownErrorStatic(
-                    "failed to bind input to model",
-                ));
-            } // MLArray::Int16Array(array_base) => todo!(),
-              // MLArray::Int8Array(array_base) => todo!(),
-              // MLArray::UInt32Array(array_base) => todo!(),
-              // MLArray::UInt16Array(array_base) => todo!(),
-              // MLArray::UInt8Array(array_base) => todo!(),
-        }
-        Ok(())
+            other => Err(format!(
+                "unsupported input array type '{}' (expected f32, f16, or i32)",
+                other.dtype_name()
+            )),
+        };
+        result.map_err(CoreMLError::UnknownError)
     }
 
     pub fn add_output_f32(&mut self, tag: impl AsRef<str>, out: impl Into<MLArray>) -> bool {
         let arr: MLArray = out.into();
-        let shape = arr.shape();
-        self.outputs
-            .insert(tag.as_ref().to_string(), ("f32", shape.to_vec()));
-        let shape: Vec<i32> = shape.iter().map(|i| *i as i32).collect();
-        let (mut data, offset) = arr.extract_to_tensor::<f32>().into_raw_vec_and_offset();
-        assert!(
-            matches!(offset, Some(0) | None),
-            "array base offset is not zero; bad aligned output buffer"
-        );
+        let shape = arr.shape().to_vec();
+        let Ok(array) = arr.try_extract_to_tensor::<f32>() else {
+            return false;
+        };
+        let data = into_contiguous_vec(array);
         let name = tag.as_ref().to_string();
-        let ptr = data.as_mut_ptr();
-        let len = data.capacity();
-        if !self.model.bindOutputF32(shape, name, ptr, len) {
+        if !self
+            .model
+            .bind_output_f32_vec(name.clone(), shape.clone(), data)
+        {
             return false;
         }
-        std::mem::forget(data);
+        self.outputs.insert(name, ("f32", shape));
         true
     }
 
@@ -583,92 +522,107 @@ impl CoreMLModel {
     /// here because `ndarray::zeros` needs `num-traits`, which `half::f16`
     /// only implements behind an off-by-default feature.
     pub fn add_output_f16(&mut self, tag: impl AsRef<str>, shape: Vec<usize>) -> bool {
-        let count: usize = shape.iter().product();
-        let Ok(array) = Array::from_shape_vec(shape.clone(), vec![half::f16::ZERO; count]) else {
+        let Ok(count) = checked_element_count(&shape) else {
             return false;
         };
-        let shape_i32: Vec<i32> = shape.iter().map(|dim| *dim as i32).collect();
-        self.outputs
-            .insert(tag.as_ref().to_string(), ("f16", shape));
-        let (mut data, offset) = array.into_raw_vec_and_offset();
-        assert!(
-            matches!(offset, Some(0) | None),
-            "array base offset is not zero; bad aligned output buffer"
-        );
+        let data = vec![half::f16::ZERO; count];
         let name = tag.as_ref().to_string();
-        let ptr = data.as_mut_ptr() as *mut u16;
-        let len = data.capacity();
-        if !self.model.bindOutputF16(shape_i32, name, ptr, len) {
+        if !self
+            .model
+            .bind_output_f16_vec(name.clone(), shape.clone(), data)
+        {
             return false;
         }
-        std::mem::forget(data);
+        self.outputs.insert(name, ("f16", shape));
         true
     }
 
     pub fn predict(&mut self) -> Result<MLModelOutput, CoreMLError> {
         self.ensure_described();
-        // Output backings are skipped when disabled, when output shapes are
-        // dynamic/empty, or once CoreML has rejected them; predictions are then
-        // copied out instead.
-        let with_backings = self.model.backings_supported()
-            && self
-                .output_specs
-                .iter()
-                .all(|spec| !spec.shape.is_empty() && !spec.shape.contains(&0));
-        for index in 0..self.output_specs.len() {
-            let (name, dtype, shape) = {
-                let spec = &self.output_specs[index];
-                (spec.name.clone(), spec.dtype, spec.shape.clone())
-            };
-            match dtype {
-                "f32" => {
-                    if with_backings {
-                        self.add_output_f32(name, Array::<f32, _>::zeros(shape));
-                    }
+        self.outputs.clear();
+        self.model.clear_outputs();
+
+        for spec in &self.output_specs {
+            if !matches!(spec.dtype, "f32" | "f16") {
+                self.model.clear_inputs();
+                self.outputs.clear();
+                self.model.clear_outputs();
+                return Err(CoreMLError::UnknownErrorStatic(
+                    "non-f32/f16 output types are not supported (yet)!",
+                ));
+            }
+        }
+
+        // Only propose zero-copy output backings when enabled and every output
+        // has a static, non-empty shape constraint; otherwise Core ML allocates
+        // its own appropriately shaped arrays and we copy them out accurately.
+        let use_backings = self.model.backings_supported()
+            && !self.output_specs.is_empty()
+            && self.output_specs.iter().all(|spec| spec.allows_backing);
+        if use_backings {
+            let mut all_bound = true;
+            for index in 0..self.output_specs.len() {
+                let (name, dtype, shape) = {
+                    let spec = &self.output_specs[index];
+                    (spec.name.clone(), spec.dtype, spec.shape.clone())
+                };
+                let bound = match dtype {
+                    "f32" => self.add_output_f32(name, Array::<f32, _>::zeros(shape)),
+                    "f16" => self.add_output_f16(name, shape),
+                    _ => false,
+                };
+                if !bound {
+                    all_bound = false;
+                    break;
                 }
-                "f16" => {
-                    if with_backings {
-                        self.add_output_f16(name, shape);
-                    }
-                }
-                _ => {
-                    self.outputs.clear();
-                    return Err(CoreMLError::UnknownErrorStatic(
-                        "non-f32/f16 output types are not supported (yet)!",
-                    ));
-                }
+            }
+            if !all_bound {
+                self.outputs.clear();
+                self.model.clear_outputs();
             }
         }
         let mut output = self.model.predict();
+        self.outputs.clear();
+        self.model.clear_outputs();
         if let Some(err) = output.getError() {
             return Err(CoreMLError::UnknownError(err));
         }
         let mut outputs = HashMap::with_capacity(self.output_specs.len());
         for spec in &self.output_specs {
-            // Query runtime shape BEFORE extracting, because outputF32/outputU16
-            // removes the entry on the zero-copy Backed path.
-            let shape = output
-                .output_shape(&spec.name)
-                .unwrap_or_else(|| spec.shape.clone());
-            match spec.dtype {
+            let array: MLArray = match spec.dtype {
                 "f32" => {
-                    let out = output.outputF32(spec.name.clone());
-                    if let Ok(array) = Array::from_shape_vec(shape, out) {
-                        outputs.insert(spec.name.clone(), array.into());
-                    }
+                    let (shape, data) = output
+                        .take_output_f32(&spec.name)
+                        .map_err(CoreMLError::UnknownError)?;
+                    Array::from_shape_vec(shape, data)
+                        .map_err(|err| {
+                            CoreMLError::UnknownError(format!(
+                                "output '{}' shape mismatch: {err}",
+                                spec.name
+                            ))
+                        })?
+                        .into()
                 }
                 "f16" => {
-                    let out = output.outputU16(spec.name.clone());
-                    if let Ok(array) = Array::from_shape_vec(shape, out) {
-                        outputs.insert(spec.name.clone(), reinterpret_u16_to_f16(array).into());
-                    }
+                    let (shape, data) = output
+                        .take_output_f16(&spec.name)
+                        .map_err(CoreMLError::UnknownError)?;
+                    Array::from_shape_vec(shape, data)
+                        .map_err(|err| {
+                            CoreMLError::UnknownError(format!(
+                                "output '{}' shape mismatch: {err}",
+                                spec.name
+                            ))
+                        })?
+                        .into()
                 }
                 _ => {
-                    eprintln!(
-                        "warning: type not one of f32 or f16, and will be skipped in the output"
-                    );
+                    return Err(CoreMLError::UnknownErrorStatic(
+                        "non-f32/f16 output types are not supported (yet)!",
+                    ));
                 }
-            }
+            };
+            outputs.insert(spec.name.clone(), array);
         }
         Ok(MLModelOutput { outputs })
     }
@@ -686,6 +640,62 @@ impl CoreMLModel {
     }
 }
 
+pub(crate) fn checked_element_count(shape: &[usize]) -> Result<usize, CoreMLError> {
+    shape.iter().try_fold(1usize, |acc, &dim| {
+        acc.checked_mul(dim).ok_or_else(|| {
+            CoreMLError::BadInputShape(format!("shape {shape:?} element count overflows usize"))
+        })
+    })
+}
+
+pub(crate) fn validate_input_shape(
+    constraints: &HashMap<String, ShapeConstraintSpec>,
+    name: &str,
+    shape: &[usize],
+) -> Result<(), CoreMLError> {
+    let Some(constraint) = constraints.get(name) else {
+        return Err(CoreMLError::BadInputShape(format!(
+            "Input feature name '{name}' not expected!"
+        )));
+    };
+    if !constraint.matches(shape) {
+        return Err(CoreMLError::BadInputShape(format!(
+            "expected shape {} found {shape:?}",
+            constraint.describe()
+        )));
+    }
+    Ok(())
+}
+
+/// Materializes an owned contiguous row-major `Vec<T>` with zero offset.
+pub(crate) fn into_contiguous_vec<T: Clone>(array: Array<T, Dim<IxDynImpl>>) -> Vec<T> {
+    let len = array.len();
+    let array = if array.is_standard_layout() {
+        array
+    } else {
+        array.as_standard_layout().into_owned()
+    };
+    let (mut data, offset) = array.into_raw_vec_and_offset();
+    match offset {
+        None | Some(0) => {
+            data.truncate(len);
+            data
+        }
+        Some(start) => data[start..start + len].to_vec(),
+    }
+}
+
+/// Resolves relative paths once so a reload opens the same compiled model.
+pub(crate) fn stable_compiled_path(path: &Path) -> PathBuf {
+    if path.is_absolute()
+        || path.as_os_str().is_empty()
+        || path.to_str().is_some_and(|path| path.starts_with("file://"))
+    {
+        return path.to_path_buf();
+    }
+    std::env::current_dir().map_or_else(|_| path.to_path_buf(), |dir| dir.join(path))
+}
+
 /// The specification and weight blobs of an in-memory `.mlpackage`.
 pub(crate) type PackageParts = (Vec<u8>, Vec<(String, Vec<u8>)>);
 
@@ -697,10 +707,35 @@ pub(crate) fn read_package(package: &Path) -> Result<PackageParts, CoreMLError> 
     let spec = std::fs::read(root.join("model.mlmodel")).map_err(CoreMLError::IoError)?;
     let mut blobs = Vec::new();
     for reference in model_path_references(&spec) {
+        if !is_safe_relative_reference(&reference) {
+            return Err(CoreMLError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unsafe @model_path reference: {reference}"),
+            )));
+        }
         let data = std::fs::read(root.join(&reference)).map_err(CoreMLError::IoError)?;
         blobs.push((reference, data));
     }
     Ok((spec, blobs))
+}
+
+fn is_safe_relative_reference(reference: &str) -> bool {
+    if reference.is_empty() {
+        return false;
+    }
+    let path = Path::new(reference);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_normal
 }
 
 /// Collects the `@model_path/...` file references embedded in a CoreML
@@ -732,35 +767,39 @@ fn is_reference_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'+' | b'@')
 }
 
-fn reinterpret_u16_to_f16(input: ndarray::ArrayD<u16>) -> ndarray::ArrayD<half::f16> {
-    let shape = input.shape().to_vec();
-    let len = input.len();
-
-    // Consume input and get the raw Vec<u32>
-    let (raw_vec, offset) = input.into_raw_vec_and_offset();
-    assert!(
-        matches!(offset, Some(0) | None),
-        "array base offset is not zero; bad aligned data reinterpret"
-    );
-
-    // SAFETY:
-    // - u32 and f32 have the same size
-    // - The underlying data is valid to reinterpret as f32
-    // - This creates a new Vec<f32> with the same bytes
-    let raw_vec_f16 = {
-        let ptr = raw_vec.as_ptr() as *mut half::f16;
-        let capacity = raw_vec.capacity();
-        std::mem::forget(raw_vec); // prevent drop of original vec
-        unsafe { Vec::from_raw_parts(ptr, len, capacity) }
-    };
-
-    // TODO SA: we know unwrap won't cause ShapeError, but avoid unwrap regardless
-    ndarray::ArrayD::from_shape_vec(ndarray::IxDyn(&shape), raw_vec_f16).unwrap()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::model_path_references;
+    use super::{
+        into_contiguous_vec, is_safe_relative_reference, model_path_references, read_package,
+        stable_compiled_path, CoreMLBatchModelWithState, CoreMLError, CoreMLModelOptions,
+        CoreMLModelWithState, NativeCoreMLError,
+    };
+    use ndarray::{Array, ShapeBuilder};
+    use std::path::Path;
+
+    #[test]
+    fn load_error_debug_redacts_model_bytes() {
+        let spec = vec![243, 244, 245];
+        let weights = vec![246, 247, 248];
+        let single = CoreMLError::FailedToLoadNative {
+            error: NativeCoreMLError::bridge("invalid specification"),
+            model: CoreMLModelWithState::from_buf(spec.clone(), CoreMLModelOptions::default()),
+        };
+        let batch = CoreMLError::FailedToLoadBatchNative {
+            error: NativeCoreMLError::bridge("invalid package"),
+            model: CoreMLBatchModelWithState::from_package(
+                spec.clone(),
+                vec![("private-weights.bin".into(), weights.clone())],
+                CoreMLModelOptions::default(),
+            ),
+        };
+        let single_debug = format!("{single:?}");
+        let batch_debug = format!("{batch:?}");
+        assert!(!single_debug.contains(&format!("{spec:?}")));
+        assert!(!batch_debug.contains(&format!("{spec:?}")));
+        assert!(!batch_debug.contains(&format!("{weights:?}")));
+        assert!(!batch_debug.contains("private-weights.bin"));
+    }
 
     #[test]
     fn collects_unique_model_path_references() {
@@ -778,5 +817,48 @@ mod tests {
     #[test]
     fn handles_specs_without_references() {
         assert!(model_path_references(b"\x08\x06").is_empty());
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_package_references() {
+        assert!(is_safe_relative_reference("weights/weight.bin"));
+        assert!(is_safe_relative_reference("./weights/weight.bin"));
+        assert!(!is_safe_relative_reference(""));
+        assert!(!is_safe_relative_reference("."));
+        assert!(!is_safe_relative_reference("/etc/passwd"));
+        assert!(!is_safe_relative_reference("../secret.bin"));
+        assert!(!is_safe_relative_reference("weights/../../secret.bin"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Data/com.apple.CoreML");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("model.mlmodel"), b"@model_path/../../secret.bin").unwrap();
+        let err = read_package(dir.path()).unwrap_err();
+        assert!(matches!(err, CoreMLError::IoError(_)));
+    }
+
+    #[test]
+    fn into_contiguous_vec_fixes_fortran_order_and_nonzero_offset() {
+        let fortran = Array::from_shape_vec((2, 3).f(), vec![1.0_f32, 4.0, 2.0, 5.0, 3.0, 6.0])
+            .unwrap()
+            .into_dyn();
+        assert!(!fortran.is_standard_layout());
+        assert_eq!(
+            into_contiguous_vec(fortran),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+
+        let mut shifted = Array::from_vec(vec![10.0_f32, 20.0, 30.0, 40.0]).into_dyn();
+        shifted.slice_collapse(ndarray::s![1..]);
+        assert_eq!(into_contiguous_vec(shifted), vec![20.0, 30.0, 40.0]);
+    }
+
+    #[test]
+    fn stable_compiled_path_only_skips_file_scheme_urls() {
+        let url = Path::new("file:///tmp/model.mlmodelc");
+        assert_eq!(stable_compiled_path(url), url);
+
+        let local = Path::new("file:model.mlmodelc");
+        assert!(stable_compiled_path(local).is_absolute());
     }
 }

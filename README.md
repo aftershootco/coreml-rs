@@ -14,8 +14,10 @@ toolchain and the macOS SDK, not Swift or a Swift runtime dependency.
 ## Compiled-bundle-only loading (breaking change)
 
 `CoreMLModelWithState::new_compiled(path, options)` and
-`CoreMLBatchModelWithState::new_compiled(path, options)` are the only model
-constructors. The path must be a filesystem path to an existing `.mlmodelc`
+`CoreMLBatchModelWithState::new_compiled(path, options)` are the only public model
+constructors. Both return unloaded state; call `.load()` before metadata access or
+prediction. The internal unloaded-wrapper constructors are private.
+The path must be a filesystem path to an existing `.mlmodelc`
 directory, not a file URL, a source `.mlmodel`/`.mlpackage`, a specification buffer,
 or an archive. CoreML itself validates the compiled contents.
 

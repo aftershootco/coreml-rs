@@ -103,7 +103,7 @@ impl CoreMLModelWithState {
         let Self::Unloaded(info, loader) = self else {
             return Ok(self);
         };
-        let mut model = CoreMLModel::load_compiled(&loader.path, &info);
+        let mut model = CoreMLModel::new_unloaded_compiled(&loader.path, &info);
         match model.model.load() {
             Ok(()) => Ok(Self::Loaded(model, info, loader)),
             Err(LoadError::Native {
@@ -268,7 +268,7 @@ impl std::fmt::Debug for Model {
 }
 
 impl CoreMLModel {
-    pub fn load_compiled(path: impl AsRef<Path>, info: &CoreMLModelInfo) -> Self {
+    fn new_unloaded_compiled(path: impl AsRef<Path>, info: &CoreMLModelInfo) -> Self {
         Self {
             model: modelWithPath(path, info.opts.compute_platform),
         }

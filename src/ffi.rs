@@ -16,6 +16,7 @@
 #![allow(non_snake_case)]
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
@@ -29,7 +30,7 @@ use objc2_core_ml::{
     MLArrayBatchProvider, MLBatchProvider, MLComputeUnits, MLDictionaryFeatureProvider,
     MLFeatureDescription, MLFeatureProvider, MLFeatureValue, MLModel, MLModelAsset,
     MLModelConfiguration, MLModelCreatorDefinedKey, MLModelDescription, MLMultiArray,
-    MLMultiArrayDataType, MLPredictionOptions,
+    MLMultiArrayDataType, MLMultiArrayShapeConstraintType, MLPredictionOptions,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSError, NSNumber, NSProcessInfo, NSString, NSURL,
@@ -384,6 +385,69 @@ impl ModelDescription {
             .and_then(|descriptions| descriptions.objectForKey(&NSString::from_str(&name)))
             .map(|description| feature_shape(&description))
             .unwrap_or_default()
+    }
+
+    /// The shapes a multi-array input accepts, or `None` when the input is not
+    /// a multi-array.
+    pub fn input_shape_constraint(&self, name: &str) -> Option<InputShape> {
+        self.inputs_by_name()
+            .and_then(|descriptions| descriptions.objectForKey(&NSString::from_str(name)))
+            .and_then(|description| InputShape::of(&description))
+    }
+}
+
+/// The shapes CoreML accepts for one multi-array input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputShape {
+    Fixed(Vec<usize>),
+    Enumerated(Vec<Vec<usize>>),
+    Range(Vec<Range<usize>>),
+}
+
+impl InputShape {
+    fn of(description: &MLFeatureDescription) -> Option<Self> {
+        let constraint = unsafe { description.multiArrayConstraint() }?;
+        let shape_constraint = unsafe { constraint.shapeConstraint() };
+        let flexible = match unsafe { shape_constraint.r#type() } {
+            MLMultiArrayShapeConstraintType::Range => {
+                let ranges = unsafe { shape_constraint.sizeRangeForDimension() };
+                (0..ranges.len())
+                    .map(|index| ranges.objectAtIndex(index).get_range())
+                    .map(|range| {
+                        range.map(|range| {
+                            range.location..range.location.saturating_add(range.length)
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(Self::Range)
+            }
+            MLMultiArrayShapeConstraintType::Enumerated => {
+                let shapes = unsafe { shape_constraint.enumeratedShapes() };
+                let shapes: Vec<_> = (0..shapes.len())
+                    .map(|index| array_to_shape(&shapes.objectAtIndex(index)))
+                    .collect();
+                (!shapes.is_empty()).then_some(Self::Enumerated(shapes))
+            }
+            _ => None,
+        };
+        Some(flexible.unwrap_or_else(|| {
+            let shape = unsafe { constraint.shape() };
+            Self::Fixed(array_to_shape(&shape))
+        }))
+    }
+
+    pub fn accepts(&self, shape: &[usize]) -> bool {
+        match self {
+            Self::Fixed(fixed) => fixed == shape,
+            Self::Enumerated(shapes) => shapes.iter().any(|allowed| allowed == shape),
+            Self::Range(ranges) => {
+                ranges.len() == shape.len()
+                    && ranges
+                        .iter()
+                        .zip(shape)
+                        .all(|(range, dim)| range.contains(dim))
+            }
+        }
     }
 }
 

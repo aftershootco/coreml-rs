@@ -1,6 +1,8 @@
 use crate::{
     ffi::MLBatchModelOutput,
-    ffi::{modelWithAssetsBatch, modelWithPackageBatch, modelWithPathBatch, BatchModel},
+    ffi::{
+        modelWithAssetsBatch, modelWithPackageBatch, modelWithPathBatch, BatchModel, InputShape,
+    },
     mlarray::MLArray,
     mlmodel::{read_package, CoreMLError, CoreMLModelInfo, CoreMLModelLoader, OutputSpec},
     CoreMLModelOptions,
@@ -268,7 +270,7 @@ pub struct CoreMLBatchModel {
     model: BatchModel,
     // save_path: Option<PathBuf>,
     outputs: HashMap<String, (&'static str, Vec<usize>)>,
-    input_shapes: HashMap<String, Vec<usize>>,
+    input_shapes: HashMap<String, InputShape>,
     output_specs: Vec<OutputSpec>,
     described: bool,
 }
@@ -341,9 +343,9 @@ impl CoreMLBatchModel {
         self.input_shapes = description
             .input_names()
             .into_iter()
-            .map(|name| {
-                let shape = description.input_shape(name.clone());
-                (name, shape)
+            .filter_map(|name| {
+                let shape = description.input_shape_constraint(&name)?;
+                Some((name, shape))
             })
             .collect();
         self.output_specs = description
@@ -373,15 +375,14 @@ impl CoreMLBatchModel {
         let name = tag.as_ref().to_string();
         let shape: Vec<usize> = input.shape().to_vec();
         self.ensure_described();
-        let arr = self.input_shapes.get(&name).cloned().unwrap_or_default();
-        if arr.len() != shape.len() || !arr.iter().eq(shape.iter()) {
-            if arr.is_empty() {
-                return Err(CoreMLError::BadInputShape(format!(
-                    "Input feature name '{name}' not expected!"
-                )));
-            }
+        let Some(allowed) = self.input_shapes.get(&name) else {
             return Err(CoreMLError::BadInputShape(format!(
-                "expected shape {arr:?} found {shape:?}"
+                "Input feature name '{name}' not expected!"
+            )));
+        };
+        if !allowed.accepts(&shape) {
+            return Err(CoreMLError::BadInputShape(format!(
+                "expected shape {allowed:?} found {shape:?}"
             )));
         }
         match input {

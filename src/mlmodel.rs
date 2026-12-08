@@ -46,6 +46,7 @@ pub struct CoreMLModelOptions {
     pub compute_platform: ComputePlatform,
     pub cache_dir: PathBuf,
     pub function_name: Option<String>,
+    pub disable_output_backing: bool,
 }
 
 impl std::fmt::Debug for CoreMLModelOptions {
@@ -59,6 +60,8 @@ impl std::fmt::Debug for CoreMLModelOptions {
                     ComputePlatform::CpuAndGpu => &"CpuAndGpu",
                 },
             )
+            .field("function_name", &self.function_name)
+            .field("disable_output_backing", &self.disable_output_backing)
             .finish()
     }
 }
@@ -392,7 +395,8 @@ impl CoreMLModel {
     pub fn load_from_path(path: String, info: CoreMLModelInfo, compiled: bool) -> Self {
         Self {
             model: modelWithPath(path, info.opts.compute_platform, compiled)
-                .with_function_name(info.opts.function_name),
+                .with_function_name(info.opts.function_name)
+                .with_disable_output_backing(info.opts.disable_output_backing),
             outputs: Default::default(),
             input_shapes: Default::default(),
             output_specs: Default::default(),
@@ -410,7 +414,8 @@ impl CoreMLModel {
                 buf.len() as isize,
                 info.opts.compute_platform,
             )
-            .with_function_name(info.opts.function_name),
+            .with_function_name(info.opts.function_name)
+            .with_disable_output_backing(info.opts.disable_output_backing),
             outputs: Default::default(),
             input_shapes: Default::default(),
             output_specs: Default::default(),
@@ -427,7 +432,8 @@ impl CoreMLModel {
     ) -> Self {
         Self {
             model: modelWithPackage(spec, blobs, info.opts.compute_platform)
-                .with_function_name(info.opts.function_name),
+                .with_function_name(info.opts.function_name)
+                .with_disable_output_backing(info.opts.disable_output_backing),
             outputs: Default::default(),
             input_shapes: Default::default(),
             output_specs: Default::default(),
@@ -600,9 +606,14 @@ impl CoreMLModel {
 
     pub fn predict(&mut self) -> Result<MLModelOutput, CoreMLError> {
         self.ensure_described();
-        // Output backings are skipped once CoreML has rejected them for a
-        // dynamically-shaped output; predictions are then copied out.
-        let with_backings = self.model.backings_supported();
+        // Output backings are skipped when disabled, when output shapes are
+        // dynamic/empty, or once CoreML has rejected them; predictions are then
+        // copied out instead.
+        let with_backings = self.model.backings_supported()
+            && self
+                .output_specs
+                .iter()
+                .all(|spec| !spec.shape.is_empty() && !spec.shape.contains(&0));
         for index in 0..self.output_specs.len() {
             let (name, dtype, shape) = {
                 let spec = &self.output_specs[index];
@@ -631,19 +642,24 @@ impl CoreMLModel {
         if let Some(err) = output.getError() {
             return Err(CoreMLError::UnknownError(err));
         }
-        let mut outputs = HashMap::with_capacity(self.outputs.len());
-        for (key, (ty, shape)) in &self.outputs {
-            match *ty {
+        let mut outputs = HashMap::with_capacity(self.output_specs.len());
+        for spec in &self.output_specs {
+            // Query runtime shape BEFORE extracting, because outputF32/outputU16
+            // removes the entry on the zero-copy Backed path.
+            let shape = output
+                .output_shape(&spec.name)
+                .unwrap_or_else(|| spec.shape.clone());
+            match spec.dtype {
                 "f32" => {
-                    let out = output.outputF32(key.clone());
-                    if let Ok(array) = Array::from_shape_vec(shape.clone(), out) {
-                        outputs.insert(key.clone(), array.into());
+                    let out = output.outputF32(spec.name.clone());
+                    if let Ok(array) = Array::from_shape_vec(shape, out) {
+                        outputs.insert(spec.name.clone(), array.into());
                     }
                 }
                 "f16" => {
-                    let out = output.outputU16(key.clone());
-                    if let Ok(array) = Array::from_shape_vec(shape.clone(), out) {
-                        outputs.insert(key.clone(), reinterpret_u16_to_f16(array).into());
+                    let out = output.outputU16(spec.name.clone());
+                    if let Ok(array) = Array::from_shape_vec(shape, out) {
+                        outputs.insert(spec.name.clone(), reinterpret_u16_to_f16(array).into());
                     }
                 }
                 _ => {

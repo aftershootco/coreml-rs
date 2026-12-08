@@ -442,8 +442,11 @@ impl CoreMLBatchModel {
                     );
                     continue;
                 }
+                let actual_shape = prediction
+                    .output_shape(key)
+                    .unwrap_or_else(|| shape.clone());
                 let out = prediction.outputF32(key.clone());
-                if let Ok(array) = Array::from_shape_vec(shape.clone(), out) {
+                if let Ok(array) = Array::from_shape_vec(actual_shape, out) {
                     values.insert(key.clone(), array.into());
                 }
             }

@@ -199,6 +199,19 @@ impl ModelOutput {
         }
     }
 
+    /// Returns the runtime shape of the multi-array output `name`, if present.
+    pub fn output_shape(&self, name: &str) -> Option<Vec<usize>> {
+        match &self.inner {
+            OutputInner::Backed(outputs) => {
+                outputs.get(name).map(|(array, _)| multi_array_shape(array))
+            }
+            OutputInner::Provider(provider) => {
+                multi_array_value(provider, name).map(|array| multi_array_shape(&array))
+            }
+            OutputInner::Empty => None,
+        }
+    }
+
     pub fn outputDescription(&self) -> Vec<String> {
         match &self.inner {
             OutputInner::Backed(outputs) => outputs
@@ -464,8 +477,9 @@ pub struct Model {
     outputs: HashMap<String, (Retained<MLMultiArray>, BackingBuffer)>,
     compute_units: MLComputeUnits,
     function_name: Option<String>,
-    /// Set when CoreML rejects output backings (dynamically-shaped outputs),
-    /// after which predictions copy their outputs out instead.
+    /// Set when CoreML rejects output backings (dynamically-shaped outputs)
+    /// or when output backings are explicitly disabled via options, after which
+    /// predictions copy their outputs out instead.
     backings_unsupported: bool,
     failed_to_load: bool,
 }
@@ -478,6 +492,16 @@ unsafe impl Send for Model {}
 impl Model {
     pub fn with_function_name(mut self, function_name: Option<String>) -> Self {
         self.function_name = function_name;
+        self
+    }
+
+    /// Disables caller-provided zero-copy output backings, copying outputs out
+    /// of CoreML's own buffers instead. Use for models with dynamic or
+    /// data-dependent output shapes where CoreML rejects output backings.
+    pub fn with_disable_output_backing(mut self, disable: bool) -> Self {
+        if disable {
+            self.backings_unsupported = true;
+        }
         self
     }
 
@@ -633,8 +657,9 @@ impl Model {
         )
     }
 
-    /// Whether this model still uses zero-copy output backings. False once
-    /// CoreML has rejected them for a dynamically-shaped output.
+    /// Whether this model still uses zero-copy output backings. False when
+    /// disabled via options or once CoreML has rejected them for a
+    /// dynamically-shaped output.
     pub fn backings_supported(&self) -> bool {
         !self.backings_unsupported
     }
@@ -832,11 +857,7 @@ impl Model {
                     };
                 }
                 Err(err)
-                    if err
-                        .localizedDescription()
-                        .to_string()
-                        .to_lowercase()
-                        .contains("output backings") =>
+                    if is_output_backing_rejection(&err.localizedDescription().to_string()) =>
                 {
                     log("CoreML rejected output backings; \
                          falling back to copy-out prediction");
@@ -1552,6 +1573,20 @@ fn copy_i32(array: &MLMultiArray) -> Vec<i32> {
     copy_bytes::<i32>(array, count)
 }
 
+fn is_output_backing_rejection(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("output backing")
+}
+
+fn multi_array_shape(array: &MLMultiArray) -> Vec<usize> {
+    let shape = unsafe { array.shape() };
+    array_to_shape(&shape)
+}
+
+fn multi_array_strides(array: &MLMultiArray) -> Vec<usize> {
+    let strides = unsafe { array.strides() };
+    array_to_shape(&strides)
+}
+
 /// Copies `count` elements out of an `MLMultiArray` through the framework's
 /// byte handler. Unlike the deprecated `dataPointer`, this materialises arrays
 /// whose backing storage is lazy (for example pixel-buffer backed outputs).
@@ -1559,18 +1594,73 @@ fn copy_bytes<T: Copy + 'static>(array: &MLMultiArray, count: usize) -> Vec<T> {
     if count == 0 {
         return Vec::new();
     }
+    let shape = multi_array_shape(array);
+    let strides = multi_array_strides(array);
     let output = std::cell::RefCell::new(Vec::new());
     let block = RcBlock::new(|ptr: NonNull<std::ffi::c_void>, size: isize| {
         let available = (size.max(0) as usize) / std::mem::size_of::<T>();
-        let available = available.min(count);
         // SAFETY: CoreML owns a buffer valid for the duration of the handler.
         let elements = unsafe { std::slice::from_raw_parts(ptr.as_ptr().cast::<T>(), available) };
-        *output.borrow_mut() = elements.to_vec();
+        *output.borrow_mut() = unpack_strided(elements, &shape, &strides, count);
     });
     // SAFETY: the handler only reads the framework-owned buffer.
     unsafe { array.getBytesWithHandler(&block) };
     drop(block);
     output.into_inner()
+}
+
+fn is_compact_row_major(shape: &[usize], strides: &[usize]) -> bool {
+    if shape.len() != strides.len() {
+        return false;
+    }
+    let mut expected = 1usize;
+    for (&dim, &stride) in shape.iter().zip(strides.iter()).rev() {
+        if dim > 1 && stride != expected {
+            return false;
+        }
+        expected = expected.saturating_mul(dim);
+    }
+    true
+}
+
+fn unpack_strided<T: Copy>(
+    elements: &[T],
+    shape: &[usize],
+    strides: &[usize],
+    count: usize,
+) -> Vec<T> {
+    if count == 0 || elements.is_empty() {
+        return Vec::new();
+    }
+    if shape.is_empty() || is_compact_row_major(shape, strides) {
+        let len = elements.len().min(count);
+        return elements[..len].to_vec();
+    }
+    let total: usize = shape.iter().product();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut result = Vec::with_capacity(total);
+    let mut indices = vec![0usize; shape.len()];
+    for _ in 0..total {
+        let offset: usize = indices
+            .iter()
+            .zip(strides.iter())
+            .map(|(&idx, &stride)| idx.saturating_mul(stride))
+            .sum();
+        if offset >= elements.len() {
+            break;
+        }
+        result.push(elements[offset]);
+        for dim in (0..shape.len()).rev() {
+            indices[dim] += 1;
+            if indices[dim] < shape[dim] {
+                break;
+            }
+            indices[dim] = 0;
+        }
+    }
+    result
 }
 
 /// Builds an `NSURL` from a filesystem path or an existing `file://` URL.
@@ -1646,5 +1736,52 @@ mod tests {
         let (shape, count) = backing_shape(&[1, 4], "out").expect("valid shape");
         assert_eq!(shape, vec![1, 4]);
         assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn detects_singular_and_plural_output_backing_errors() {
+        assert!(is_output_backing_rejection(
+            "The output feature named output's shape is data dependent and doesn't allow user specified output backing object."
+        ));
+        assert!(is_output_backing_rejection(
+            "Output backings are not supported"
+        ));
+        assert!(!is_output_backing_rejection("Input shape mismatch"));
+    }
+
+    #[test]
+    fn with_disable_output_backing_disables_backings() {
+        assert!(Model::empty(ComputePlatform::Cpu).backings_supported());
+        assert!(
+            !Model::empty(ComputePlatform::Cpu)
+                .with_disable_output_backing(true)
+                .backings_supported()
+        );
+        assert!(
+            Model::empty(ComputePlatform::Cpu)
+                .with_disable_output_backing(false)
+                .backings_supported()
+        );
+    }
+
+    #[test]
+    fn unpack_strided_handles_compact_and_padded_layouts() {
+        let compact = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(
+            unpack_strided(&compact, &[2, 3], &[3, 1], 6),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+
+        let padded = vec![1.0f32, 2.0, 3.0, 99.0, 4.0, 5.0, 6.0, 99.0];
+        assert_eq!(
+            unpack_strided(&padded, &[2, 3], &[4, 1], 6),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        );
+
+        let singleton = vec![10.0f32, 20.0, 30.0, 40.0];
+        assert_eq!(
+            unpack_strided(&singleton, &[1, 4], &[16, 1], 4),
+            vec![10.0, 20.0, 30.0, 40.0]
+        );
     }
 }

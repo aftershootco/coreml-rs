@@ -1785,3 +1785,157 @@ mod tests {
         );
     }
 }
+
+/// One op (ML Program) or layer (neural network) of a Core ML compute plan.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlanOp {
+    /// The op's first output name (ML Program) or the layer name.
+    pub name: String,
+    /// Operator (`conv`, `softmax`, ...) or layer type.
+    pub op_type: String,
+    /// Device Core ML prefers to run it on: `CPU`, `GPU` or `NeuralEngine`.
+    pub preferred_device: String,
+    /// Every device it could run on.
+    pub supported_devices: Vec<String>,
+    /// Estimated share of the model's cost, 0-1 (ML Program only).
+    pub estimated_cost: Option<f64>,
+}
+
+fn device_name(device: &ProtocolObject<dyn objc2_core_ml::MLComputeDeviceProtocol>) -> String {
+    let object: &AnyObject = device.as_ref();
+    match object.class().name().to_str().unwrap_or_default() {
+        "MLCPUComputeDevice" => "CPU".to_string(),
+        "MLGPUComputeDevice" => "GPU".to_string(),
+        "MLNeuralEngineComputeDevice" => "NeuralEngine".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Loads `MLComputePlan` (macOS 14.4+) and blocks until it finishes.
+fn load_compute_plan(
+    path: Option<&Path>,
+    asset: Option<&MLModelAsset>,
+    config: &MLModelConfiguration,
+) -> Result<Retained<objc2_core_ml::MLComputePlan>, String> {
+    use objc2_core_ml::MLComputePlan;
+    struct SendPlan(Retained<MLComputePlan>);
+    // SAFETY: the plan is only read after the handler hands it over.
+    unsafe impl Send for SendPlan {}
+
+    type Slot = Mutex<Option<Result<SendPlan, String>>>;
+    let slot = Arc::new((Slot::new(None), Condvar::new()));
+    let signal = Arc::clone(&slot);
+    let handler = RcBlock::new(move |plan: *mut MLComputePlan, error: *mut NSError| {
+        let result = if let Some(plan) = unsafe { Retained::retain(plan) } {
+            Ok(SendPlan(plan))
+        } else if let Some(error) = unsafe { error.as_ref() } {
+            Err(error.localizedDescription().to_string())
+        } else {
+            Err("CoreML failed to build the compute plan without reporting an error".to_string())
+        };
+        let (lock, condvar) = &*signal;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(result);
+            condvar.notify_one();
+        }
+    });
+    match (path, asset) {
+        (Some(path), _) => unsafe {
+            MLComputePlan::loadContentsOfURL_configuration_completionHandler(
+                &file_url(path),
+                config,
+                &handler,
+            )
+        },
+        (None, Some(asset)) => unsafe {
+            MLComputePlan::loadModelAsset_configuration_completionHandler(asset, config, &handler)
+        },
+        (None, None) => return Err("model has neither a compiled path nor an asset".to_string()),
+    }
+    let (lock, condvar) = &*slot;
+    let mut guard = lock
+        .lock()
+        .map_err(|_| "compute plan lock was poisoned".to_string())?;
+    while guard.is_none() {
+        guard = condvar
+            .wait(guard)
+            .map_err(|_| "compute plan wait was poisoned".to_string())?;
+    }
+    guard.take().expect("guard is Some after the wait loop").map(|p| p.0)
+}
+
+/// Collects every operation of an ML Program block, descending into nested
+/// blocks (`cond`, `while_loop`). Ops without a device usage (`const`) are skipped.
+fn collect_program_ops(
+    plan: &objc2_core_ml::MLComputePlan,
+    block: &objc2_core_ml::MLModelStructureProgramBlock,
+    out: &mut Vec<PlanOp>,
+) {
+    for op in unsafe { block.operations() }.iter() {
+        for nested in unsafe { op.blocks() }.iter() {
+            collect_program_ops(plan, &nested, out);
+        }
+        let Some(usage) = (unsafe { plan.computeDeviceUsageForMLProgramOperation(&op) }) else {
+            continue;
+        };
+        let name = unsafe { op.outputs() }
+            .iter()
+            .next()
+            .map(|o| unsafe { o.name() }.to_string())
+            .unwrap_or_default();
+        out.push(PlanOp {
+            name,
+            op_type: unsafe { op.operatorName() }.to_string(),
+            preferred_device: device_name(&*unsafe { usage.preferredComputeDevice() }),
+            supported_devices: unsafe { usage.supportedComputeDevices() }
+                .iter()
+                .map(|d| device_name(&d))
+                .collect(),
+            estimated_cost: unsafe { plan.estimatedCostOfMLProgramOperation(&op) }
+                .map(|c| unsafe { c.weight() }),
+        });
+    }
+}
+
+impl Model {
+    /// The compute plan Core ML builds for this model and its compute units:
+    /// where each op or layer runs, where it could run, and (ML Program only)
+    /// its estimated cost. Needs macOS 14.4 or later.
+    pub fn compute_plan(&self) -> Result<Vec<PlanOp>, String> {
+        let config = model_configuration(self.compute_units, self.function_name.as_deref())
+            .ok_or_else(|| "this macOS cannot select a function of a multifunction model".to_string())?;
+        let plan = load_compute_plan(
+            self.compiled_path.as_deref(),
+            self.model_asset.as_deref(),
+            &config,
+        )?;
+        let structure = unsafe { plan.modelStructure() };
+        let mut ops = Vec::new();
+        if let Some(program) = unsafe { structure.program() } {
+            let functions = unsafe { program.functions() };
+            for function in unsafe { functions.objectEnumerator() } {
+                collect_program_ops(&plan, &*unsafe { function.block() }, &mut ops);
+            }
+        } else if let Some(network) = unsafe { structure.neuralNetwork() } {
+            for layer in unsafe { network.layers() }.iter() {
+                let Some(usage) = (unsafe { plan.computeDeviceUsageForNeuralNetworkLayer(&layer) })
+                else {
+                    continue;
+                };
+                ops.push(PlanOp {
+                    name: unsafe { layer.name() }.to_string(),
+                    op_type: unsafe { layer.r#type() }.to_string(),
+                    preferred_device: device_name(&*unsafe { usage.preferredComputeDevice() }),
+                    supported_devices: unsafe { usage.supportedComputeDevices() }
+                        .iter()
+                        .map(|d| device_name(&d))
+                        .collect(),
+                    estimated_cost: None,
+                });
+            }
+        } else {
+            return Err("compute plan has no ML Program or neural network structure".to_string());
+        }
+        Ok(ops)
+    }
+}

@@ -12,7 +12,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-pub use crate::ffi::MLModelOutput;
+pub use crate::ffi::{MLModelOutput, PlanOp};
 
 use thiserror::Error;
 
@@ -340,6 +340,15 @@ impl CoreMLModelWithState {
         }
     }
 
+    /// Where Core ML plans to run each op or layer, with the same compute
+    /// units as the model (see [`CoreMLModel::compute_plan`]).
+    pub fn compute_plan(&self) -> Result<Vec<PlanOp>, CoreMLError> {
+        match self {
+            CoreMLModelWithState::Unloaded(_, _) => Err(CoreMLError::ModelNotLoaded),
+            CoreMLModelWithState::Loaded(core_mlmodel, _, _) => core_mlmodel.compute_plan(),
+        }
+    }
+
     pub fn add_input(
         &mut self,
         tag: impl AsRef<str>,
@@ -392,6 +401,13 @@ impl std::fmt::Debug for Model {
 }
 
 impl CoreMLModel {
+    /// Core ML's compute plan for this model: each op or layer's preferred
+    /// and supported devices and, for ML Programs, its estimated cost.
+    /// Needs macOS 14.4 or later.
+    pub fn compute_plan(&self) -> Result<Vec<PlanOp>, CoreMLError> {
+        self.model.compute_plan().map_err(CoreMLError::UnknownError)
+    }
+
     pub fn load_from_path(path: String, info: CoreMLModelInfo, compiled: bool) -> Self {
         Self {
             model: modelWithPath(path, info.opts.compute_platform, compiled)

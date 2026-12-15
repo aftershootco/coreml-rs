@@ -63,6 +63,9 @@ unsafe fn compile_model_at_url(model_url: &NSURL) -> Result<Retained<NSURL>, Str
 pub enum ComputePlatform {
     Cpu,
     CpuAndANE,
+    /// CPU, GPU and Neural Engine: Core ML picks per op. Ops the Neural Engine
+    /// can't run (e.g. FP32 compute) go to the GPU rather than only the CPU.
+    All,
     /// Matches the historical default: CPU + GPU, leaving the ANE out of the
     /// default path because it is opt-in on Apple silicon.
     #[default]
@@ -75,6 +78,7 @@ impl ComputePlatform {
             ComputePlatform::Cpu => MLComputeUnits::CPUOnly,
             ComputePlatform::CpuAndANE => MLComputeUnits::CPUAndNeuralEngine,
             ComputePlatform::CpuAndGpu => MLComputeUnits::CPUAndGPU,
+            ComputePlatform::All => MLComputeUnits::All,
         }
     }
 }

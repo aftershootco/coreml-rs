@@ -163,6 +163,45 @@ pub struct CoreMLLoadError<M> {
 #[error("Core ML operation timed out after {0:?}")]
 pub struct TimeoutError(pub Duration);
 
+/// Slim, structured error type for the `0.6.0` Core ML API.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum CoreMLError {
+    #[error("Core ML I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid path: {0}")]
+    InvalidPath(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("invalid output: {0}")]
+    InvalidOutput(String),
+    #[error("bad input shape: {0}")]
+    BadInputShape(String),
+    #[error(transparent)]
+    TypeMismatch(#[from] crate::mlarray::MLArrayTypeError),
+    #[error("unsupported feature: {0}")]
+    UnsupportedFeature(String),
+    #[error("{api} requires macOS {required} or newer")]
+    UnsupportedOs {
+        api: &'static str,
+        required: &'static str,
+    },
+    #[error("model is not loaded")]
+    ModelNotLoaded,
+    #[error("Core ML operation timed out after {0:?}")]
+    Timeout(Duration),
+    #[error(transparent)]
+    Native(#[from] NativeCoreMLError),
+    #[error(transparent)]
+    Load(Box<LoadFailure>),
+}
+
+impl From<TimeoutError> for CoreMLError {
+    fn from(value: TimeoutError) -> Self {
+        Self::Timeout(value.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

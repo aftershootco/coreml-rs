@@ -9,6 +9,7 @@ compile_error!("coreml-rs only supports macOS");
 #[allow(dead_code)] // Consumed incrementally by Commits 3-5; removed in Commit 5.
 pub(crate) mod sys;
 
+pub mod batch;
 #[cfg(feature = "cache")]
 pub mod cache;
 pub mod error;
@@ -16,18 +17,23 @@ pub mod ffi;
 pub mod mlarray;
 pub mod mlbatchmodel;
 pub mod mlmodel;
+pub mod model;
 pub mod options;
+pub mod pool;
 pub mod types;
 
 // re-exports
+pub use batch::BatchDataSource;
 #[cfg(feature = "cache")]
 pub use cache::{CompiledCache, CACHE_SCHEMA_VERSION};
 pub use mlarray::{MLArray, MLArrayTypeError, MLDataType};
 pub use mlmodel::{CoreMLModelOptions, CoreMLModelWithState};
+pub use model::{CoreMLModel, ModelState};
 pub use options::{
     BatchErrorPolicy, CacheConfig, ComputePlatform, FallbackPolicy, ModelOptions, PredictOptions,
     ReshapeFrequency, SpecializationStrategy,
 };
+pub use pool::{BufferPool, ModelLease, ModelPool, OutputBuffers, PageAlignedBuffer};
 pub use sys::compute::{
     ComputeDeviceInfo, ComputeDeviceKind, ComputePlanSummary, ModelStructureSummary,
 };

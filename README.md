@@ -1,232 +1,76 @@
 ## coreml-rs
 
-`coreml-rs` is an experimental Rust library providing bindings for Apple's Core ML framework.
-Core ML is Apple's machine learning framework for integrating machine learning models into macOS applications.
-
-The crate talks to the Objective-C framework directly through [`objc2`](https://crates.io/crates/objc2) and
-[`objc2-core-ml`](https://crates.io/crates/objc2-core-ml). There is **no Swift runtime dependency and no Swift
-toolchain requirement**: building needs only a Rust toolchain and the macOS SDK, and the resulting binary links
-only system frameworks.
+`coreml-rs` provides Rust bindings for Apple's Core ML framework directly over Objective-C via [`objc2`](https://crates.io/crates/objc2) and [`objc2-core-ml`](https://crates.io/crates/objc2-core-ml). There is **no Swift runtime dependency and no Swift toolchain requirement**.
 
 ### Requirements
 
-- macOS 13 or newer (the CoreML features this crate uses, such as `MLModelAsset`, require it).
-- The macOS SDK with the CoreML framework.
+- macOS 13+ for standard loading and async compilation (`compileModelAtURL:completionHandler:`).
+- macOS 14+ for async predictions with timeout (`predict_with_timeout`) and compute-device probing (`all_compute_devices` / `available_compute_devices`).
+- macOS 14.4+ for `MLOptimizationHints` (`reshape_frequency`), `MLComputePlan`, and `MLModelStructure`.
+- macOS 15+ for in-memory `.mlpackage` loading (`load_package` / `load_package_dir`), multi-function selection (`function_name`, `inspect_asset`), `specialization_strategy`, and stateful inference (`MLState` via `ModelState`).
+- macOS 26+ for native `i8` `MLMultiArray` tensors and `SurfaceBuffer::new_i8`.
 
-> Earlier versions linked a Swift static library and required `libswift_Concurrency.dylib` (and, on Intel, a
-> correctly deployed Swift runtime). That is no longer the case.
+### Features in `0.6.0`
 
-## Status
+- **Immutable, thread-safe `CoreMLModel` (`Send + Sync`)**: Predictions take `&self`, enabling concurrent inference over a shared `Arc<CoreMLModel>` or bounded `ModelPool`.
+- **Full Core ML types**: `MLArray` supports `f64`, `f32`, `f16` (`half::f16`), `i32`, and `i8` (macOS 26+), with explicit `to_f32_array()` / `into_f32_widening()` helpers and zero `transmute`. `FeatureValue` also covers `PixelBuffer` (BGRA/ARGB/Gray8), `SurfaceBuffer` (IOSurface-backed `MLMultiArray`), `Int64`, `Double`, `String`, `Dictionary`, and `Sequence`.
+- **Dynamic batching & resilience**: Custom Objective-C `MLBatchProvider`, empty/sparse validation, optional dynamic-batch stacking (`prefer_stacked_batch`) for `Ranges`/`Enumerated` axis 0, and `BatchErrorPolicy` (`FailFast`, `RetryIndividually`, `ChunkAndRetry`).
+- **Zero-copy reusable buffers**: `PageAlignedBuffer`, `BufferPool`, and `OutputBuffers` with `verify_backing` inside `getBytesWithHandler:`.
+- **Persistent compiled cache (`cache` feature, default)**: Atomic, `flock`-locked `CompiledCache` keyed by schema version, model SHA-256, architecture, OS build version, and compile options. Caller-owned `.mlmodelc` bundles passed to `load_compiled` are never copied, modified, or cached.
+- **Compute units & fallback**: `ComputePlatform::{Cpu, CpuAndGpu, CpuAndANE, All}` and `FallbackPolicy::Ordered`.
+- **Rich diagnostics**: Full `NSError` chain (`domain`, `code`, `MLModelErrorCode`, `failure_reason`, `recovery_suggestion`, `debug_description`, recursive `underlying_errors`).
+- **Optional Cargo features**: `cache` (default), `metal` (`preferred_metal_device`), `tracing` (downgrade/fallback warnings).
 
-This project is currently work in progress.
-The primary goal is to enable Rust developers to utilize Core ML models within their applications, leveraging Rust's performance and safety features for the rest of the ML infrastructure.
+### Usage
 
-## Roadmap
-
-- Cleanup & fix bugs with the types and allow more input formats.
-- Build zerocopy types for more efficiently passing inputs and outputs.
-- Provide more configuration options for models.
-
-## Features
-
-- **Model Loading**: Load Core ML models into Rust applications, either from disk or from an in-memory buffer.
-- **Inference**: Perform inference using loaded models, with caller-owned output buffers (zero copy).
-- **Data Handling**: `f32`, `f16` (as `u16`), and `i32` tensor inputs; `f32` and `f16` outputs.
-
-## Installation
-
-To include `coreml-rs` in your project, add the following to your `Cargo.toml` dependencies:
-```toml
-[dependencies]
-coreml-rs = { git = "https://github.com/aftershootco/coreml-rs" }
-```
-
-## Usage
-
-### Simple Inference
-
-Load a Core ML model from a `.mlmodel` file and perform a single inference:
+#### Single Inference
 
 ```rust
-use coreml_rs::{ComputePlatform, CoreMLModelOptions, CoreMLModelWithState};
-use ndarray::{Array, Array4};
-
-pub fn main() {
-    let file = std::fs::read("./demo/model_3.mlmodel").unwrap();
-
-    let model_options = CoreMLModelOptions {
-        compute_platform: ComputePlatform::CpuAndANE,
-        ..Default::default()
-    };
-
-    let mut model = CoreMLModelWithState::from_buf(file, model_options);
-
-    let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
-    input.fill(1.0f32);
-
-    let Ok(_) = model.add_input("image", input.into_dyn()) else {
-        panic!("failed to add input feature, `image` to the model");
-    };
-
-    let output = model.predict().unwrap();
-    for (_name, value) in output.outputs {
-        let _output: Array<f32, _> = value.extract_to_tensor();
-    }
-
-    // Use output as needed
-}
-```
-
-`CoreMLModelWithState::new` accepts a `.mlmodel`/`.mlpackage` that is compiled on load, and
-`CoreMLModelWithState::new_compiled` accepts an already compiled `.mlmodelc`. Use
-`CoreMLModelWithState::compile_to(package, dest)` to compile once into a permanent location and load it
-later with `new_compiled`.
-
-### Batch Inference
-
-Batch prediction uses `CoreMLBatchModelWithState`:
-
-```rust
-use coreml_rs::{mlbatchmodel::CoreMLBatchModelWithState, ComputePlatform, CoreMLModelOptions};
-use ndarray::{Array, Array4};
-
-pub fn main() {
-    let file = std::fs::read("./demo/model_3.mlmodel").unwrap();
-
-    let model_options = CoreMLModelOptions {
-        compute_platform: ComputePlatform::CpuAndANE,
-        ..Default::default()
-    };
-
-    let mut model = CoreMLBatchModelWithState::from_buf(file, model_options);
-
-    let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
-    input.fill(1.0f32);
-
-    // Add one input per batch element.
-    for index in 0..10 {
-        let _ = model.add_input("image", input.clone().into_dyn(), index);
-    }
-
-    let output = model.predict().unwrap();
-    for element in output.outputs {
-        for (_name, value) in element {
-            let _output: Array<f32, _> = value.extract_to_tensor();
-        }
-    }
-}
-```
-
-### Loading from a Zip Archive
-
-Load a model from a zip archive containing an `.mlpackage`:
-
-```rust
-use coreml_rs::{ComputePlatform, CoreMLModelOptions, CoreMLModelWithState};
-use ndarray::{Array, Array4};
-use std::path::PathBuf;
-
-fn unzip_to_path_from_hash(buf: &[u8]) -> Option<PathBuf> {
-    fn get_cache_filename(model_buffer: &[u8]) -> String {
-        use sha2::Digest;
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(model_buffer);
-        let hash = hasher.finalize();
-        format!("{:x}.mlpackage", hash)
-    }
-    let name = get_cache_filename(buf);
-
-    let path = PathBuf::from("/tmp/coreml-aftershoot/");
-    let path = path.join(name);
-    _ = std::fs::remove_dir_all(&path);
-    _ = std::fs::remove_file(&path);
-
-    let mut res = zip::ZipArchive::new(std::io::Cursor::new(buf)).ok()?;
-    res.extract(&path).ok()?;
-
-    let m = path.join("model.mlpackage");
-    if m.exists() {
-        Some(m)
-    } else {
-        None
-    }
-}
-
-pub fn main() {
-    let buf = std::fs::read("./demo/model_2.zip").unwrap();
-
-    let model_path = unzip_to_path_from_hash(&buf).unwrap();
-
-    let model_options = CoreMLModelOptions {
-        compute_platform: ComputePlatform::CpuAndANE,
-        ..Default::default()
-    };
-
-    let mut model = CoreMLModelWithState::new(model_path, model_options).load().unwrap();
-
-    let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
-    input.fill(1.0f32);
-
-    let Ok(_) = model.add_input("image", input.into_dyn()) else {
-        panic!("failed to add input feature, `image` to the model");
-    };
-
-    let output = model.predict().unwrap();
-    for (_name, value) in output.outputs {
-        let _output: Array<f32, _> = value.extract_to_tensor();
-    }
-
-    // Use output as needed
-}
-```
-
-### Memory Management
-
-Unload and reload models to manage memory usage:
-
-```rust
-use coreml_rs::{ComputePlatform, CoreMLModelOptions, CoreMLModelWithState};
+use coreml_rs::{
+    ComputePlatform, CoreMLModel, FeatureMap, FeatureValue, ModelOptions, PredictOptions,
+};
 use ndarray::Array4;
 
 pub fn main() {
-    let file = std::fs::read("./demo/model_3.mlmodel").unwrap();
-
-    let model_options = CoreMLModelOptions {
-        compute_platform: ComputePlatform::CpuAndANE,
+    let bytes = std::fs::read("./demo/model_3.mlmodel").unwrap();
+    let opts = ModelOptions {
+        compute_platform: ComputePlatform::All,
         ..Default::default()
     };
+    let model = CoreMLModel::load_bytes(bytes, &opts).unwrap();
 
-    let mut model = CoreMLModelWithState::from_buf(file, model_options);
+    let mut inputs = FeatureMap::new();
+    inputs.insert(
+        "image".into(),
+        FeatureValue::MultiArray(Array4::<f32>::ones((1, 3, 512, 512)).into_dyn().into()),
+    );
 
-    let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
-    input.fill(1.0f32);
-
-    let Ok(_) = model.add_input("image", input.clone().into_dyn()) else {
-        panic!("failed to add input feature, `image` to the model");
-    };
-
-    let _ = model.predict();
-
-    // Unload model to free memory
-    let unloaded_model = model.unload().unwrap();
-
-    // Later, reload the model (from the compiled cache, without recompiling)
-    let mut model = unloaded_model.load().unwrap();
-
-    // Add input again and predict
-    let Ok(_) = model.add_input("image", input.into_dyn()) else {
-        panic!("failed to add input feature, `image` to the model");
-    };
-
-    let _ = model.predict();
-
-    // Use output as needed
+    let outputs = model.predict(&inputs, &PredictOptions::default()).unwrap();
+    let _ = outputs;
 }
 ```
 
-**Note**: These examples assume specific model inputs/outputs. Adjust based on your model's specifications.
+#### Loading Apple-Encrypted Compiled Models
 
-## Contributing
+Pass the encrypted `.mlmodelc` directory to `CoreMLModel::load_compiled` (or compat `CoreMLModelWithState::new_compiled` / `CoreMLBatchModelWithState::new_compiled`). Core ML handles decryption and key retrieval for the authorized host app; the directory stays caller-owned and unmodified across reload.
 
-Contributions are welcome!
-If you have experience with Core ML and Rust, consider helping to advance this project.
+#### Batch Inference & Dynamic Stacking
+
+See [examples/batch.rs](examples/batch.rs) and [examples/zip.rs](examples/zip.rs).
+
+#### Stateful & Multi-Function Models (macOS 15+)
+
+- Select a function with `ModelOptions { function_name: Some("triple".into()), ..Default::default() }` or inspect available names via `CoreMLModel::inspect_asset(path)`.
+- Allocate a `ModelState` (`Send`, `!Sync`) with `model.new_state()` and pass `&mut state` to `model.predict_stateful(&inputs, &mut state, &opts)`.
+
+### Compatibility Wrappers
+
+`CoreMLModelWithState` and `CoreMLBatchModelWithState` remain available as thin wrappers over `CoreMLModel`. `load()` now returns `CoreMLLoadError<Self>` with a boxed model handle so `CoreMLError` stays small. Raw-pointer helpers under `coreml_rs::ffi` were removed in `0.6.0` (the module remains as a deprecated re-export shim).
+
+### Testing Encrypted Model Loading
+
+Set `COREML_ENCRYPTED_MODEL`, `COREML_INPUT_DIR`, and `COREML_BASELINE_DIR`, build `cargo test --test load --no-run`, sign the binary with the required entitlements, and run:
+
+```sh
+"$TEST_EXECUTABLE" --ignored --exact encrypted_model_matches_external_baselines_after_reload
+```

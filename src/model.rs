@@ -2,14 +2,14 @@ use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use objc2::rc::Retained;
 use objc2_core_ml::{MLModel, MLModelAsset, MLState};
 use objc2_foundation::NSData;
 
-use crate::batch::{run_batch_partial, run_batch_with_policy};
+use crate::batch::{run_batch_partial, run_batch_with_policy, BatchDataSource};
 use crate::error::{CoreMLError, LoadSource, MLModelErrorCode};
 use crate::options::{ComputePlatform, FallbackPolicy, ModelOptions, PredictOptions};
 use crate::pool::OutputBuffers;
@@ -21,13 +21,26 @@ use crate::sys::compute::{
     load_model_structure, ComputeDeviceInfo, ComputePlanSummary, ModelStructureSummary,
 };
 use crate::sys::model::{
-    asset_from_package, asset_from_spec_bytes, build_model_configuration, compiled_url,
-    describe_model, inspect_asset_functions, load_model_from_asset, load_model_from_url,
-    new_state as sys_new_state, predict_sync, predict_with_timeout as sys_predict_with_timeout,
-    read_package_dir, validate_compiled_dir,
+    asset_from_package, asset_from_spec_bytes, build_model_configuration, build_output_meta,
+    compiled_url, describe_model, inspect_asset_functions, load_model_from_asset,
+    load_model_from_url, new_state as sys_new_state, next_model_id, predict_batch_native,
+    predict_into_buffers_sync, predict_sync, predict_with_timeout as sys_predict_with_timeout,
+    predict_with_timeout_owned as sys_predict_with_timeout_owned, read_package_dir,
+    validate_compiled_dir, OutputMeta,
 };
 use crate::sys::url::path_to_file_url;
 use crate::types::{FeatureMap, ModelDescription};
+
+/// Result of [`CoreMLModel::predict_into_buffers`].
+#[derive(Debug)]
+pub enum BackedPredictOutput {
+    /// Core ML wrote every output directly into the caller's [`OutputBuffers`]
+    /// with zero copy-out.
+    InBuffers,
+    /// Core ML rejected `outputBackings` or allocated its own output buffer(s);
+    /// the owned results are returned here so no data is lost.
+    Owned(FeatureMap),
+}
 
 /// Mutable inference state for stateful Core ML models (macOS 15+).
 ///
@@ -67,8 +80,10 @@ enum FallbackSource {
 }
 
 struct ActiveModel {
+    id: u64,
     platform: ComputePlatform,
     model: Retained<MLModel>,
+    output_meta: Arc<OutputMeta>,
 }
 
 /// Immutable, thread-safe Core ML model handle (`Send + Sync`).
@@ -315,15 +330,17 @@ impl CoreMLModel {
         if let Some(timeout) = opts.timeout {
             return self.predict_with_timeout(inputs, timeout, opts);
         }
-        let (mut platform, mut model) = self.current_active();
+        let (mut platform, mut model, mut model_id, mut output_meta) = self.current_active();
         loop {
-            match predict_sync(&model, &self.description, inputs, None, None, opts) {
+            match predict_sync(&model, model_id, &output_meta, inputs, None, None, opts) {
                 Ok(out) => return Ok(out),
                 Err(err) if should_retry_predict_on_fallback(&err) => {
                     match self.try_advance_fallback(platform) {
-                        Some((next_platform, next_model)) => {
+                        Some((next_platform, next_model, next_id, next_meta)) => {
                             platform = next_platform;
                             model = next_model;
+                            model_id = next_id;
+                            output_meta = next_meta;
                         }
                         None => return Err(err),
                     }
@@ -334,7 +351,9 @@ impl CoreMLModel {
     }
 
     /// Runs synchronous inference writing directly into caller-owned
-    /// `OutputBuffers` when output shapes are statically fixed.
+    /// `OutputBuffers` when output shapes are statically fixed, returning
+    /// owned `MLArray`s. Prefer [`Self::predict_into_buffers`] to avoid the
+    /// final copy into `FeatureMap`.
     ///
     /// Cannot be combined with `opts.timeout`: Core ML cannot cancel an
     /// in-flight prediction, so caller-borrowed buffers cannot be safely
@@ -351,11 +370,12 @@ impl CoreMLModel {
                 "predict_with_buffers cannot combine caller-borrowed OutputBuffers with opts.timeout; use predict() or predict_with_timeout()".into(),
             ));
         }
-        let (mut platform, mut model) = self.current_active();
+        let (mut platform, mut model, mut model_id, mut output_meta) = self.current_active();
         loop {
             match predict_sync(
                 &model,
-                &self.description,
+                model_id,
+                &output_meta,
                 inputs,
                 Some(buffers),
                 None,
@@ -364,9 +384,53 @@ impl CoreMLModel {
                 Ok(out) => return Ok(out),
                 Err(err) if should_retry_predict_on_fallback(&err) => {
                     match self.try_advance_fallback(platform) {
-                        Some((next_platform, next_model)) => {
+                        Some((next_platform, next_model, next_id, next_meta)) => {
                             platform = next_platform;
                             model = next_model;
+                            model_id = next_id;
+                            output_meta = next_meta;
+                        }
+                        None => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Runs synchronous inference writing directly into caller-owned
+    /// [`OutputBuffers`] with **zero** copy-out when Core ML honors
+    /// `outputBackings`.
+    ///
+    /// Returns [`BackedPredictOutput::InBuffers`] when every output was
+    /// verified written directly into `buffers`, or
+    /// [`BackedPredictOutput::Owned`] if Core ML allocated its own output(s)
+    /// or rejected `outputBackings`.
+    ///
+    /// Cannot be combined with `opts.timeout`; returns
+    /// [`CoreMLError::UnsupportedFeature`] when `opts.timeout` is `Some`.
+    pub fn predict_into_buffers(
+        &self,
+        inputs: &FeatureMap,
+        buffers: &mut OutputBuffers,
+        opts: &PredictOptions,
+    ) -> Result<BackedPredictOutput, CoreMLError> {
+        if opts.timeout.is_some() {
+            return Err(CoreMLError::UnsupportedFeature(
+                "predict_into_buffers cannot combine caller-borrowed OutputBuffers with opts.timeout; use predict() or predict_with_timeout()".into(),
+            ));
+        }
+        let (mut platform, mut model, mut model_id, mut output_meta) = self.current_active();
+        loop {
+            match predict_into_buffers_sync(&model, model_id, &output_meta, inputs, buffers, opts) {
+                Ok(out) => return Ok(out),
+                Err(err) if should_retry_predict_on_fallback(&err) => {
+                    match self.try_advance_fallback(platform) {
+                        Some((next_platform, next_model, next_id, next_meta)) => {
+                            platform = next_platform;
+                            model = next_model;
+                            model_id = next_id;
+                            output_meta = next_meta;
                         }
                         None => return Err(err),
                     }
@@ -387,8 +451,20 @@ impl CoreMLModel {
         timeout: Duration,
         _opts: &PredictOptions,
     ) -> Result<FeatureMap, CoreMLError> {
-        let (_, model) = self.current_active();
+        let (_, model, _, _) = self.current_active();
         sys_predict_with_timeout(&model, inputs, timeout)
+    }
+
+    /// Consumes `inputs` and runs an async prediction bounded by `timeout`
+    /// (macOS 14+), moving standard-layout tensor buffers without cloning.
+    pub fn predict_with_timeout_owned(
+        &self,
+        inputs: FeatureMap,
+        timeout: Duration,
+        _opts: &PredictOptions,
+    ) -> Result<FeatureMap, CoreMLError> {
+        let (_, model, _, _) = self.current_active();
+        sys_predict_with_timeout_owned(&model, inputs, timeout)
     }
 
     pub fn predict_batch(
@@ -396,15 +472,24 @@ impl CoreMLModel {
         items: &[FeatureMap],
         opts: &PredictOptions,
     ) -> Result<Vec<FeatureMap>, CoreMLError> {
-        let (mut platform, mut model) = self.current_active();
+        let (mut platform, mut model, mut model_id, mut output_meta) = self.current_active();
         loop {
-            match run_batch_with_policy(&model, &self.description, items, opts) {
+            match run_batch_with_policy(
+                &model,
+                model_id,
+                &output_meta,
+                &self.description,
+                items,
+                opts,
+            ) {
                 Ok(out) => return Ok(out),
                 Err(err) if should_retry_predict_on_fallback(&err) => {
                     match self.try_advance_fallback(platform) {
-                        Some((next_platform, next_model)) => {
+                        Some((next_platform, next_model, next_id, next_meta)) => {
                             platform = next_platform;
                             model = next_model;
+                            model_id = next_id;
+                            output_meta = next_meta;
                         }
                         None => return Err(err),
                     }
@@ -414,18 +499,27 @@ impl CoreMLModel {
         }
     }
 
+    /// Executes a batch supplied lazily through a custom [`BatchDataSource`].
+    pub fn predict_batch_source(
+        &self,
+        source: Box<dyn BatchDataSource>,
+    ) -> Result<Vec<FeatureMap>, CoreMLError> {
+        let (_, model, _, _) = self.current_active();
+        predict_batch_native(&model, source)
+    }
+
     pub fn predict_batch_partial(
         &self,
         items: &[FeatureMap],
         opts: &PredictOptions,
     ) -> Vec<Result<FeatureMap, CoreMLError>> {
-        let (_, model) = self.current_active();
-        run_batch_partial(&model, items, opts)
+        let (_, model, model_id, output_meta) = self.current_active();
+        run_batch_partial(&model, model_id, &output_meta, &self.description, items, opts)
     }
 
     /// Allocates a new mutable state buffer for stateful models (macOS 15+).
     pub fn new_state(&self) -> Result<ModelState, CoreMLError> {
-        let (_, model) = self.current_active();
+        let (_, model, _, _) = self.current_active();
         let inner = sys_new_state(&model)?;
         Ok(ModelState {
             inner,
@@ -440,10 +534,11 @@ impl CoreMLModel {
         state: &mut ModelState,
         opts: &PredictOptions,
     ) -> Result<FeatureMap, CoreMLError> {
-        let (_, model) = self.current_active();
+        let (_, model, model_id, output_meta) = self.current_active();
         predict_sync(
             &model,
-            &self.description,
+            model_id,
+            &output_meta,
             inputs,
             None,
             Some(&state.inner),
@@ -490,15 +585,20 @@ impl CoreMLModel {
         self.retry_on_predict
     }
 
-    fn current_active(&self) -> (ComputePlatform, Retained<MLModel>) {
+    fn current_active(&self) -> (ComputePlatform, Retained<MLModel>, u64, Arc<OutputMeta>) {
         let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
-        (guard.platform, guard.model.clone())
+        (
+            guard.platform,
+            guard.model.clone(),
+            guard.id,
+            Arc::clone(&guard.output_meta),
+        )
     }
 
     fn try_advance_fallback(
         &self,
         failed_platform: ComputePlatform,
-    ) -> Option<(ComputePlatform, Retained<MLModel>)> {
+    ) -> Option<(ComputePlatform, Retained<MLModel>, u64, Arc<OutputMeta>)> {
         if !self.retry_on_predict || self.fallback_order.is_empty() {
             return None;
         }
@@ -514,7 +614,12 @@ impl CoreMLModel {
         // reloaded model instead of issuing a redundant reload.
         if let Some(current_pos) = self.fallback_order.iter().position(|&p| p == guard.platform) {
             if current_pos > failed_pos {
-                return Some((guard.platform, guard.model.clone()));
+                return Some((
+                    guard.platform,
+                    guard.model.clone(),
+                    guard.id,
+                    Arc::clone(&guard.output_meta),
+                ));
             }
         }
         let candidates = remaining_fallback_platforms(&self.fallback_order, guard.platform);
@@ -527,9 +632,13 @@ impl CoreMLModel {
                         to = ?candidate,
                         "Core ML prediction failed with generic error; downgraded compute platform"
                     );
+                    let id = next_model_id();
+                    let output_meta = Arc::new(build_output_meta(&new_model, &self.description));
+                    guard.id = id;
                     guard.platform = candidate;
                     guard.model = new_model.clone();
-                    return Some((candidate, new_model));
+                    guard.output_meta = Arc::clone(&output_meta);
+                    return Some((candidate, new_model, id, output_meta));
                 }
                 Err(_reload_err) => {
                     #[cfg(feature = "tracing")]
@@ -560,11 +669,16 @@ impl CoreMLModel {
                 retry_on_predict,
             } => (order.clone(), *retry_on_predict),
         };
-        let keep_fallback = retry_on_predict && !fallback_order.is_empty() && fallback_source.is_some();
+        let keep_fallback =
+            retry_on_predict && !fallback_order.is_empty() && fallback_source.is_some();
+        let id = next_model_id();
+        let output_meta = Arc::new(build_output_meta(&model, &description));
         Self {
             active: RwLock::new(ActiveModel {
+                id,
                 platform: active_platform,
                 model,
+                output_meta,
             }),
             _asset_data: asset_data,
             compiled_path,

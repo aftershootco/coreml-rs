@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
 use half::f16;
-use ndarray::{Array, ArrayViewD, Dim, IxDyn, IxDynImpl, ShapeBuilder};
+use ndarray::{Array, Dim, IxDynImpl};
+#[cfg(test)]
+use ndarray::{ArrayViewD, IxDyn, ShapeBuilder};
 use objc2::rc::Retained;
 use objc2::AnyThread;
 use objc2_core_ml::{MLMultiArray, MLMultiArrayDataType};
@@ -55,12 +57,47 @@ pub(crate) fn is_dense_row_major(shape: &[usize], strides: &[usize]) -> Result<b
     if shape.len() != strides.len() {
         return Ok(false);
     }
-    let expected = row_major_strides(shape)?;
-    Ok(shape
-        .iter()
-        .zip(strides)
-        .zip(expected)
-        .all(|((&dim, &stride), expected)| dim <= 1 || stride == expected))
+    let mut expected = 1usize;
+    for index in (0..shape.len()).rev() {
+        let dim = shape[index];
+        if dim > 1 && strides[index] != expected {
+            return Ok(false);
+        }
+        expected = expected
+            .checked_mul(dim)
+            .ok_or_else(|| format!("strides for shape {shape:?} overflow usize"))?;
+    }
+    Ok(true)
+}
+
+fn nsarray_matches_shape(array: &NSArray<NSNumber>, expected: &[usize]) -> bool {
+    if array.len() != expected.len() {
+        return false;
+    }
+    (0..expected.len()).all(|index| {
+        usize::try_from(array.objectAtIndex(index).longLongValue()).ok() == Some(expected[index])
+    })
+}
+
+fn nsarray_is_dense_row_major(shape: &[usize], strides: &NSArray<NSNumber>) -> bool {
+    if shape.len() != strides.len() {
+        return false;
+    }
+    let mut expected = 1usize;
+    for index in (0..shape.len()).rev() {
+        let Ok(stride) = usize::try_from(strides.objectAtIndex(index).longLongValue()) else {
+            return false;
+        };
+        let dim = shape[index];
+        if dim > 1 && stride != expected {
+            return false;
+        }
+        let Some(next) = expected.checked_mul(dim) else {
+            return false;
+        };
+        expected = next;
+    }
+    true
 }
 
 pub(crate) fn numbers_to_nsarray(values: &[usize]) -> Retained<NSArray<NSNumber>> {
@@ -173,9 +210,71 @@ pub(crate) fn ml_array_to_ns(array: &MLArray) -> Result<Retained<MLMultiArray>, 
     }
 }
 
+/// Converts an owned `MLArray` into an `MLMultiArray`, moving its backing
+/// `Vec<T>` without copying when the tensor is standard-layout with offset 0.
+pub(crate) fn ml_array_into_ns(array: MLArray) -> Result<Retained<MLMultiArray>, String> {
+    match array {
+        MLArray::Float64Array(a) => {
+            let shape = a.shape().to_vec();
+            multi_array_from_vec(&shape, into_contiguous_vec(a), MLDataType::F64)
+        }
+        MLArray::Float32Array(a) => {
+            let shape = a.shape().to_vec();
+            multi_array_from_vec(&shape, into_contiguous_vec(a), MLDataType::F32)
+        }
+        MLArray::Float16Array(a) => {
+            let shape = a.shape().to_vec();
+            multi_array_from_vec(&shape, into_contiguous_vec(a), MLDataType::F16)
+        }
+        MLArray::Int32Array(a) => {
+            let shape = a.shape().to_vec();
+            multi_array_from_vec(&shape, into_contiguous_vec(a), MLDataType::I32)
+        }
+        MLArray::Int8Array(a) => {
+            let shape = a.shape().to_vec();
+            multi_array_from_vec(&shape, into_contiguous_vec(a), MLDataType::I8)
+        }
+    }
+}
+
+/// Creates an `MLMultiArray` borrowing `array`'s contiguous buffer without
+/// cloning when `array` is in standard row-major layout (falling back to a
+/// contiguous copy only for non-contiguous/strided inputs).
+///
+/// # Safety
+///
+/// The caller must guarantee that `array` remains alive and unmutated for the
+/// entire lifetime of the returned `MLMultiArray` and any Objective-C object
+/// retaining it, and that Core ML only reads from it synchronously (never pass
+/// the result to an async `completionHandler` prediction).
+pub(crate) unsafe fn ml_array_to_ns_borrowed(
+    array: &MLArray,
+) -> Result<Retained<MLMultiArray>, String> {
+    match array {
+        MLArray::Float64Array(a) => array_to_ns_borrowed(a, MLDataType::F64),
+        MLArray::Float32Array(a) => array_to_ns_borrowed(a, MLDataType::F32),
+        MLArray::Float16Array(a) => array_to_ns_borrowed(a, MLDataType::F16),
+        MLArray::Int32Array(a) => array_to_ns_borrowed(a, MLDataType::I32),
+        MLArray::Int8Array(a) => array_to_ns_borrowed(a, MLDataType::I8),
+    }
+}
+
+unsafe fn array_to_ns_borrowed<T: Clone + Send + 'static>(
+    array: &Array<T, Dim<IxDynImpl>>,
+    dtype: MLDataType,
+) -> Result<Retained<MLMultiArray>, String> {
+    if let Some(slice) = array.as_slice() {
+        let Some(ptr) = NonNull::new(slice.as_ptr().cast_mut().cast::<std::ffi::c_void>()) else {
+            return Err("null tensor buffer pointer".to_string());
+        };
+        return multi_array_borrowed(ptr, array.shape(), dtype).map_err(|err| err.to_string());
+    }
+    multi_array_from_vec(array.shape(), into_contiguous_vec(array.clone()), dtype)
+}
+
 /// Creates a borrowed `MLMultiArray` backed by caller-owned storage (e.g.
-/// `PageAlignedBuffer`). The caller must ensure the `MLMultiArray` is dropped
-/// before the backing buffer is freed.
+/// `PageAlignedBuffer` or a borrowed input slice). The caller must ensure the
+/// `MLMultiArray` is dropped before the backing buffer is freed or mutated.
 ///
 /// # Safety
 ///
@@ -195,14 +294,15 @@ pub(crate) unsafe fn multi_array_borrowed(
     let strides = row_major_strides(shape).map_err(|e| Box::new(NativeCoreMLError::bridge(&e)))?;
     let ns_shape = numbers_to_nsarray(shape);
     let ns_strides = numbers_to_nsarray(&strides);
-    let noop = RcBlock::new(|_ptr: NonNull<std::ffi::c_void>| {});
+    // `deallocator` is nullable in `MLMultiArray.h:152`; passing `None` avoids
+    // allocating a no-op block on every borrowed tensor.
     MLMultiArray::initWithDataPointer_shape_dataType_strides_deallocator_error(
         MLMultiArray::alloc(),
         ptr,
         &ns_shape,
         to_ns_data_type(dtype),
         &ns_strides,
-        Some(&noop),
+        None,
     )
     .map_err(|err| Box::new(error_from_nserror(&err)))
 }
@@ -220,20 +320,14 @@ pub(crate) fn verify_backing(
         return false;
     }
     let raw_shape = unsafe { array.shape() };
-    let Ok(shape) = nsarray_to_shape(&raw_shape) else {
-        return false;
-    };
-    if shape != expected_shape {
+    if !nsarray_matches_shape(&raw_shape, expected_shape) {
         return false;
     }
     let raw_strides = unsafe { array.strides() };
-    let Ok(strides) = nsarray_to_shape(&raw_strides) else {
-        return false;
-    };
-    if !matches!(is_dense_row_major(&shape, &strides), Ok(true)) {
+    if !nsarray_is_dense_row_major(expected_shape, &raw_strides) {
         return false;
     }
-    let Ok(count) = checked_product(&shape) else {
+    let Ok(count) = checked_product(expected_shape) else {
         return false;
     };
     let Some(expected_bytes) = count.checked_mul(expected_dtype.byte_size()) else {
@@ -256,6 +350,7 @@ pub(crate) fn verify_backing(
 /// (`NS_NOESCAPE`) using the array's runtime shape and strides (supporting both
 /// dense row-major and strided layouts). Returns `Err` on dtype mismatch,
 /// misalignment, rank mismatch, overflow, or undersized buffer.
+#[cfg(test)]
 pub(crate) fn with_array_view<T: Copy + 'static, R>(
     array: &MLMultiArray,
     expected_dtype: MLDataType,
@@ -375,6 +470,27 @@ pub(crate) unsafe fn copy_strided_elements<T: Copy>(
 
     let mut dst = Vec::with_capacity(count);
     let rank = shape.len();
+    if aligned && rank >= 1 && strides[rank - 1] == 1 {
+        let row_len = shape[rank - 1];
+        let num_rows = count / row_len;
+        let mut coord = vec![0usize; rank - 1];
+        for _ in 0..num_rows {
+            let mut row_offset = 0usize;
+            for d in 0..(rank - 1) {
+                row_offset += coord[d] * strides[d];
+            }
+            dst.extend_from_slice(std::slice::from_raw_parts(base.add(row_offset), row_len));
+            for d in (0..(rank - 1)).rev() {
+                coord[d] += 1;
+                if coord[d] < shape[d] {
+                    break;
+                }
+                coord[d] = 0;
+            }
+        }
+        return Ok(dst);
+    }
+
     let mut coord = vec![0usize; rank];
     for _ in 0..count {
         let mut offset = 0usize;
@@ -403,51 +519,36 @@ pub(crate) fn copy_ml_array(array: &MLMultiArray) -> Result<MLArray, String> {
     let dtype = from_ns_data_type(raw_type)
         .ok_or_else(|| format!("unsupported MLMultiArrayDataType: {raw_type:?}"))?;
     match dtype {
-        MLDataType::F64 => with_array_view::<f64, _>(array, dtype, |v| {
-            MLArray::Float64Array(v.to_owned())
-        })
-        .or_else(|_| {
+        MLDataType::F64 => {
             let (shape, data) = copy_typed::<f64>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Float64Array)
                 .map_err(|err| err.to_string())
-        }),
-        MLDataType::F32 => with_array_view::<f32, _>(array, dtype, |v| {
-            MLArray::Float32Array(v.to_owned())
-        })
-        .or_else(|_| {
+        }
+        MLDataType::F32 => {
             let (shape, data) = copy_typed::<f32>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Float32Array)
                 .map_err(|err| err.to_string())
-        }),
-        MLDataType::F16 => with_array_view::<f16, _>(array, dtype, |v| {
-            MLArray::Float16Array(v.to_owned())
-        })
-        .or_else(|_| {
+        }
+        MLDataType::F16 => {
             let (shape, data) = copy_typed::<f16>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Float16Array)
                 .map_err(|err| err.to_string())
-        }),
-        MLDataType::I32 => with_array_view::<i32, _>(array, dtype, |v| {
-            MLArray::Int32Array(v.to_owned())
-        })
-        .or_else(|_| {
+        }
+        MLDataType::I32 => {
             let (shape, data) = copy_typed::<i32>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Int32Array)
                 .map_err(|err| err.to_string())
-        }),
-        MLDataType::I8 => with_array_view::<i8, _>(array, dtype, |v| {
-            MLArray::Int8Array(v.to_owned())
-        })
-        .or_else(|_| {
+        }
+        MLDataType::I8 => {
             let (shape, data) = copy_typed::<i8>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Int8Array)
                 .map_err(|err| err.to_string())
-        }),
+        }
     }
 }
 
@@ -500,4 +601,88 @@ pub(crate) fn copy_typed<T: Copy + 'static>(
         .into_inner()
         .ok_or_else(|| "getBytesWithHandler did not invoke handler".to_string())??;
     Ok((shape, data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_dense_row_major_handles_dense_singleton_strided_and_errors() {
+        assert_eq!(is_dense_row_major(&[2, 3, 4], &[12, 4, 1]), Ok(true));
+        assert_eq!(is_dense_row_major(&[2, 1, 3], &[3, 99, 1]), Ok(true));
+        assert_eq!(is_dense_row_major(&[], &[]), Ok(true));
+        assert_eq!(is_dense_row_major(&[2, 3], &[4, 1]), Ok(false));
+        assert_eq!(is_dense_row_major(&[2, 3], &[1, 2]), Ok(false));
+        assert_eq!(is_dense_row_major(&[2, 3], &[3]), Ok(false));
+        assert!(is_dense_row_major(&[usize::MAX, 2], &[2, 1]).is_err());
+    }
+
+    #[test]
+    fn copy_strided_elements_row_memcpy_and_non_unit_inner_stride() {
+        // 2x3 tensor with row stride 5 (padded inner rows, stride[last] == 1).
+        let buf = [1_f32, 2.0, 3.0, -1.0, -1.0, 4.0, 5.0, 6.0, -1.0, -1.0];
+        let copied = unsafe { copy_strided_elements(buf.as_ptr(), buf.len(), &[2, 3], &[5, 1], 6) }
+            .unwrap();
+        assert_eq!(copied, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        // Unaligned pointer with inner stride 1 falls back to read_unaligned safely.
+        let mut raw = vec![0_u8; buf.len() * 4 + 2];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buf.as_ptr().cast::<u8>(),
+                raw.as_mut_ptr().add(2),
+                buf.len() * 4,
+            );
+            let unaligned = copy_strided_elements(
+                raw.as_ptr().add(2).cast::<f32>(),
+                buf.len(),
+                &[2, 3],
+                &[5, 1],
+                6,
+            )
+            .unwrap();
+            assert_eq!(unaligned, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        }
+
+        // Non-unit inner stride (transposed 3x2 view into the same 2x5 buffer).
+        let col = unsafe { copy_strided_elements(buf.as_ptr(), buf.len(), &[3, 2], &[1, 5], 6) }
+            .unwrap();
+        assert_eq!(col, vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    }
+
+    #[test]
+    fn ml_array_into_and_borrowed_preserve_data_and_avoid_copy() {
+        let data = vec![10_f32, 20.0, 30.0, 40.0];
+        let expected_ptr = data.as_ptr();
+        let arr = MLArray::from(Array::from_shape_vec(vec![2, 2], data).unwrap());
+
+        let borrowed = unsafe { ml_array_to_ns_borrowed(&arr) }.unwrap();
+        let got_ptr = std::cell::Cell::new(std::ptr::null::<std::ffi::c_void>());
+        let block = RcBlock::new(|ptr: NonNull<std::ffi::c_void>, _size: isize| {
+            got_ptr.set(ptr.as_ptr());
+        });
+        unsafe { borrowed.getBytesWithHandler(&block) };
+        assert_eq!(got_ptr.get(), expected_ptr.cast());
+        drop(block);
+        drop(borrowed);
+
+        let moved = ml_array_into_ns(arr).unwrap();
+        let moved_ptr = std::cell::Cell::new(std::ptr::null::<std::ffi::c_void>());
+        let block2 = RcBlock::new(|ptr: NonNull<std::ffi::c_void>, _size: isize| {
+            moved_ptr.set(ptr.as_ptr());
+        });
+        unsafe { moved.getBytesWithHandler(&block2) };
+        assert_eq!(moved_ptr.get(), expected_ptr.cast());
+        assert!(copy_ml_array(&moved)
+            .unwrap()
+            .try_into_f32()
+            .unwrap()
+            .as_slice()
+            .unwrap()
+            == [10.0, 20.0, 30.0, 40.0]);
+        drop(block2);
+        // Hard error must not double-invoke handler or succeed on dtype mismatch.
+        assert!(with_array_view::<i32, _>(&moved, MLDataType::I32, |_| ()).is_err());
+    }
 }

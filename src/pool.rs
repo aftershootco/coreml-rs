@@ -4,6 +4,9 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use objc2::rc::Retained;
+use objc2_core_ml::MLMultiArray;
+
 use crate::error::CoreMLError;
 use crate::mlarray::MLDataType;
 use crate::model::CoreMLModel;
@@ -145,10 +148,50 @@ impl BufferPool {
     }
 }
 
+/// Cached `MLMultiArray` wrapper referencing a uniquely owned `PageAlignedBuffer`.
+pub(crate) struct CachedArray {
+    pub(crate) array: Retained<MLMultiArray>,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) dtype: MLDataType,
+    pub(crate) verified_model_id: Option<u64>,
+}
+
+// SAFETY: `CachedArray` is owned exclusively inside `OutputBuffers`, only
+// accessed through `&mut OutputBuffers`, and dropped before the backing
+// `PageAlignedBuffer` is freed or returned to a `BufferPool`.
+unsafe impl Send for CachedArray {}
+unsafe impl Sync for CachedArray {}
+
+/// Owns a `PageAlignedBuffer` together with its cached `MLMultiArray` wrapper.
+/// `cached` is declared before `buffer` so Rust drops the native wrapper before
+/// freeing or returning the backing memory.
+pub(crate) struct BackedEntry {
+    pub(crate) cached: Option<CachedArray>,
+    pub(crate) buffer: PageAlignedBuffer,
+}
+
+impl BackedEntry {
+    fn from_buffer(buffer: PageAlignedBuffer) -> Self {
+        Self {
+            cached: None,
+            buffer,
+        }
+    }
+
+    fn into_buffer(mut self) -> PageAlignedBuffer {
+        drop(self.cached.take());
+        self.buffer
+    }
+}
+
 /// Collection of named reusable output backing buffers, optionally returned to
 /// a [`BufferPool`] on drop.
+///
+/// Reusing the same `OutputBuffers` across predictions also caches the native
+/// `MLMultiArray` wrapper and model compatibility verification, avoiding
+/// per-call allocations and `isAllowedValue:` checks.
 pub struct OutputBuffers {
-    buffers: HashMap<String, PageAlignedBuffer>,
+    buffers: HashMap<String, BackedEntry>,
     pool: Option<BufferPool>,
 }
 
@@ -168,9 +211,10 @@ impl OutputBuffers {
     }
 
     pub fn insert(&mut self, name: impl Into<String>, buffer: PageAlignedBuffer) {
-        if let Some(old) = self.buffers.insert(name.into(), buffer) {
+        if let Some(old) = self.buffers.insert(name.into(), BackedEntry::from_buffer(buffer)) {
+            let old_buf = old.into_buffer();
             if let Some(pool) = &self.pool {
-                pool.return_buffer(old);
+                pool.return_buffer(old_buf);
             }
         }
     }
@@ -190,23 +234,42 @@ impl OutputBuffers {
     }
 
     pub fn get(&self, name: &str) -> Option<&PageAlignedBuffer> {
-        self.buffers.get(name)
+        self.buffers.get(name).map(|entry| &entry.buffer)
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut PageAlignedBuffer> {
-        self.buffers.get_mut(name)
+        self.buffers.get_mut(name).map(|entry| &mut entry.buffer)
     }
 
     pub fn remove(&mut self, name: &str) -> Option<PageAlignedBuffer> {
-        self.buffers.remove(name)
+        self.buffers.remove(name).map(BackedEntry::into_buffer)
     }
 
     pub fn take_all(&mut self) -> HashMap<String, PageAlignedBuffer> {
-        std::mem::take(&mut self.buffers)
+        self.buffers
+            .drain()
+            .map(|(k, entry)| (k, entry.into_buffer()))
+            .collect()
     }
 
     pub fn restore(&mut self, returned: HashMap<String, PageAlignedBuffer>) {
-        self.buffers = returned;
+        self.buffers = returned
+            .into_iter()
+            .map(|(k, buf)| (k, BackedEntry::from_buffer(buf)))
+            .collect();
+    }
+
+    pub(crate) fn entry_remove(&mut self, name: &str) -> Option<BackedEntry> {
+        self.buffers.remove(name)
+    }
+
+    pub(crate) fn entry_insert(&mut self, name: String, entry: BackedEntry) {
+        if let Some(old) = self.buffers.insert(name, entry) {
+            let old_buf = old.into_buffer();
+            if let Some(pool) = &self.pool {
+                pool.return_buffer(old_buf);
+            }
+        }
     }
 }
 
@@ -219,8 +282,8 @@ impl Default for OutputBuffers {
 impl Drop for OutputBuffers {
     fn drop(&mut self) {
         if let Some(pool) = &self.pool {
-            for (_, buf) in self.buffers.drain() {
-                pool.return_buffer(buf);
+            for (_, entry) in self.buffers.drain() {
+                pool.return_buffer(entry.into_buffer());
             }
         }
     }

@@ -457,7 +457,28 @@ fn cache_pool_buffers_timeout_fallback_and_compute_plan() {
         &[-1.0, 2.0, 0.0, -3.0]
     );
 
-    // Async predict_with_timeout (macOS 14+)
+    // Zero-copy predict_into_buffers reuses cached MLMultiArray wrappers without `.to_vec()`.
+    match model
+        .predict_into_buffers(&x, &mut buffers, &PredictOptions::default())
+        .unwrap()
+    {
+        coreml_rs::BackedPredictOutput::InBuffers => {
+            let y_bytes = buffers.get("y").unwrap().as_bytes();
+            let y_vals: Vec<f32> = y_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            assert_eq!(y_vals, vec![3.0, -3.0, 1.0, 7.0]);
+        }
+        coreml_rs::BackedPredictOutput::Owned(map) => {
+            assert_eq!(
+                unwrap_tensor(&map, "y").try_into_f32().unwrap().as_slice().unwrap(),
+                &[3.0, -3.0, 1.0, 7.0]
+            );
+        }
+    }
+
+    // Async predict_with_timeout & owned move variant (macOS 14+)
     if objc2::available!(macos = 14.0) {
         let tout = model
             .predict_with_timeout(&x, Duration::from_secs(5), &PredictOptions::default())
@@ -465,6 +486,13 @@ fn cache_pool_buffers_timeout_fallback_and_compute_plan() {
         assert_eq!(
             unwrap_tensor(&tout, "y").try_into_f32().unwrap().as_slice().unwrap(),
             &[3.0, -3.0, 1.0, 7.0]
+        );
+        let tout_owned = model
+            .predict_with_timeout_owned(x.clone(), Duration::from_secs(5), &PredictOptions::default())
+            .unwrap();
+        assert_eq!(
+            unwrap_tensor(&tout_owned, "z").try_into_f32().unwrap().as_slice().unwrap(),
+            &[-1.0, 2.0, 0.0, -3.0]
         );
         let devices = CoreMLModel::all_compute_devices().unwrap();
         assert!(!devices.is_empty());

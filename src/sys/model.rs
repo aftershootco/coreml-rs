@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,25 +8,112 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::sel;
 use objc2_core_ml::{
-    MLBatchProvider, MLComputeUnits, MLFeatureProvider, MLModel, MLModelAsset,
-    MLModelConfiguration, MLMultiArray, MLOptimizationHints, MLPredictionOptions,
-    MLReshapeFrequencyHint, MLSpecializationStrategy, MLState,
+    MLBatchProvider, MLComputeUnits, MLFeatureDescription, MLFeatureProvider, MLFeatureValue,
+    MLModel, MLModelAsset, MLModelConfiguration, MLMultiArray, MLOptimizationHints,
+    MLPredictionOptions, MLReshapeFrequencyHint, MLSpecializationStrategy, MLState,
 };
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSObjectProtocol, NSString, NSURL};
 
 use crate::error::{CoreMLError, LoadFailure, LoadSource, NativeCoreMLError};
 use crate::mlarray::{MLArray, MLDataType};
+use crate::model::BackedPredictOutput;
 use crate::options::{
     ComputePlatform, ModelOptions, PredictOptions, ReshapeFrequency, SpecializationStrategy,
 };
-use crate::pool::{OutputBuffers, PageAlignedBuffer};
+use crate::pool::{BackedEntry, CachedArray, OutputBuffers, PageAlignedBuffer};
 use crate::sys::availability::{macos_14, macos_14_4, macos_15, with_pool};
 use crate::sys::batch::RustBatchProvider;
 use crate::sys::error::error_from_nserror;
-use crate::sys::feature::{build_feature_provider, extract_feature_map, parse_model_description};
+use crate::sys::feature::{
+    build_feature_provider, build_feature_provider_borrowed, build_feature_provider_owned,
+    extract_feature_map, parse_model_description,
+};
 use crate::sys::multi_array::{copy_ml_array, multi_array_borrowed, verify_backing};
 use crate::sys::url::{parse_file_url, path_to_file_url};
 use crate::types::{FeatureKind, FeatureMap, FeatureValue, ModelDescription};
+
+static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_model_id() -> u64 {
+    NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) struct StaticOutputMeta {
+    pub(crate) name: String,
+    pub(crate) ns_name: Retained<NSString>,
+    pub(crate) shape: Vec<usize>,
+    pub(crate) dtype: MLDataType,
+    pub(crate) byte_len: usize,
+    pub(crate) description: Option<Retained<MLFeatureDescription>>,
+}
+
+/// Precomputed immutable output metadata cached per `ActiveModel` so steady-state
+/// predictions skip `modelDescription()`, `outputDescriptionsByName()`, and
+/// per-call `NSString` allocations.
+pub(crate) struct OutputMeta {
+    pub(crate) all_static_backable: bool,
+    pub(crate) outputs: Vec<StaticOutputMeta>,
+}
+
+// SAFETY: Every field in `OutputMeta` / `StaticOutputMeta` (`NSString`,
+// `MLFeatureDescription`, shapes, and primitive scalars) is immutable after
+// construction and used only for read-only metadata lookups and
+// `isAllowedValue:` checks.
+unsafe impl Send for OutputMeta {}
+unsafe impl Sync for OutputMeta {}
+
+pub(crate) fn build_output_meta(model: &MLModel, description: &ModelDescription) -> OutputMeta {
+    let all_static_backable = !description.outputs.is_empty()
+        && description.outputs.values().all(|spec| match &spec.kind {
+            FeatureKind::MultiArray(info) => info.constraint.allows_static_backing(&info.shape),
+            _ => false,
+        });
+    if !all_static_backable {
+        return OutputMeta {
+            all_static_backable: false,
+            outputs: Vec::new(),
+        };
+    }
+    let outputs = with_pool(|| {
+        let model_desc: Option<Retained<objc2_core_ml::MLModelDescription>> =
+            unsafe { objc2::msg_send![model, modelDescription] };
+        let out_descs = model_desc.map(|desc| unsafe { desc.outputDescriptionsByName() });
+        let mut items = Vec::with_capacity(description.outputs.len());
+        for (name, spec) in &description.outputs {
+            let FeatureKind::MultiArray(info) = &spec.kind else {
+                return None;
+            };
+            let byte_len = info
+                .shape
+                .iter()
+                .try_fold(1usize, |a, &d| a.checked_mul(d))
+                .and_then(|c| c.checked_mul(info.dtype.byte_size()))?;
+            let ns_name = NSString::from_str(name);
+            let out_desc = out_descs
+                .as_ref()
+                .and_then(|descs| descs.objectForKey(&ns_name));
+            items.push(StaticOutputMeta {
+                name: name.clone(),
+                ns_name,
+                shape: info.shape.clone(),
+                dtype: info.dtype,
+                byte_len,
+                description: out_desc,
+            });
+        }
+        Some(items)
+    });
+    match outputs {
+        Some(outputs) => OutputMeta {
+            all_static_backable: true,
+            outputs,
+        },
+        None => OutputMeta {
+            all_static_backable: false,
+            outputs: Vec::new(),
+        },
+    }
+}
 
 pub(crate) fn to_ml_compute_units(platform: ComputePlatform) -> MLComputeUnits {
     match platform {
@@ -456,98 +543,126 @@ pub(crate) fn compiled_url(url_str: &str) -> Result<Retained<NSURL>, CoreMLError
     parse_file_url(url_str).map_err(CoreMLError::Native)
 }
 
-/// Holds a borrowed `MLMultiArray` together with its `PageAlignedBuffer`.
-/// `array` is declared before `buffer` so Rust drops the native wrapper before
-/// freeing the backing memory.
-struct BackedSlot {
-    array: Retained<MLMultiArray>,
-    buffer: PageAlignedBuffer,
-    shape: Vec<usize>,
-    dtype: MLDataType,
-}
-
 pub(crate) fn predict_sync(
     model: &MLModel,
-    description: &ModelDescription,
+    model_id: u64,
+    output_meta: &OutputMeta,
+    inputs: &FeatureMap,
+    buffers: Option<&mut OutputBuffers>,
+    state: Option<&MLState>,
+    opts: &PredictOptions,
+) -> Result<FeatureMap, CoreMLError> {
+    match predict_sync_inner(model, model_id, output_meta, inputs, buffers, state, opts, false)? {
+        BackedPredictOutput::Owned(map) => Ok(map),
+        BackedPredictOutput::InBuffers => unreachable!("zero_copy_output=false always returns Owned"),
+    }
+}
+
+pub(crate) fn predict_into_buffers_sync(
+    model: &MLModel,
+    model_id: u64,
+    output_meta: &OutputMeta,
+    inputs: &FeatureMap,
+    buffers: &mut OutputBuffers,
+    opts: &PredictOptions,
+) -> Result<BackedPredictOutput, CoreMLError> {
+    predict_sync_inner(
+        model,
+        model_id,
+        output_meta,
+        inputs,
+        Some(buffers),
+        None,
+        opts,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn predict_sync_inner(
+    model: &MLModel,
+    model_id: u64,
+    output_meta: &OutputMeta,
     inputs: &FeatureMap,
     mut buffers: Option<&mut OutputBuffers>,
     state: Option<&MLState>,
     opts: &PredictOptions,
-) -> Result<FeatureMap, CoreMLError> {
+    zero_copy_output: bool,
+) -> Result<BackedPredictOutput, CoreMLError> {
     with_pool(|| {
-        let provider = build_feature_provider(inputs, None)?;
+        // SAFETY: `provider` and all borrowed `MLMultiArray`s live strictly inside
+        // this synchronous `with_pool` block and are drained before `inputs` is
+        // released by the caller.
+        let provider = unsafe { build_feature_provider_borrowed(inputs)? };
         let provider_ref = ProtocolObject::from_ref(&*provider);
 
-        let wants_backings = opts.use_output_backings
-            && !description.outputs.is_empty()
-            && description.outputs.values().all(|spec| match &spec.kind {
-                FeatureKind::MultiArray(info) => info.constraint.allows_static_backing(&info.shape),
-                _ => false,
-            });
-
-        let mut backed_slots: HashMap<String, BackedSlot> = HashMap::new();
-        if wants_backings {
+        let mut backed_slots: Vec<(&StaticOutputMeta, BackedEntry)> = Vec::new();
+        if opts.use_output_backings && output_meta.all_static_backable {
             if let Some(pool_buffers) = buffers.as_deref_mut() {
+                backed_slots.reserve(output_meta.outputs.len());
                 let mut all_ok = true;
-                let model_desc = unsafe { model.modelDescription() };
-                let out_descs = unsafe { model_desc.outputDescriptionsByName() };
-                for (name, spec) in &description.outputs {
-                    let FeatureKind::MultiArray(info) = &spec.kind else {
+                for spec in &output_meta.outputs {
+                    let Some(mut entry) = pool_buffers.entry_remove(&spec.name) else {
                         all_ok = false;
                         break;
                     };
-                    let Some(mut buf) = pool_buffers.remove(name) else {
-                        all_ok = false;
-                        break;
-                    };
-                    let expected_bytes = info
-                        .shape
-                        .iter()
-                        .try_fold(1usize, |a, &d| a.checked_mul(d))
-                        .and_then(|c| c.checked_mul(info.dtype.byte_size()));
-                    if buf.dtype() != info.dtype
-                        || match expected_bytes {
-                            None => true,
-                            Some(b) => buf.byte_len() < b,
-                        }
+                    if entry.buffer.dtype() != spec.dtype
+                        || entry.buffer.byte_len() < spec.byte_len
                     {
-                        pool_buffers.insert(name.clone(), buf);
+                        pool_buffers.entry_insert(spec.name.clone(), entry);
                         all_ok = false;
                         break;
                     }
-                    let ns_arr = match unsafe {
-                        multi_array_borrowed(buf.non_null_void(), &info.shape, info.dtype)
-                    } {
-                        Ok(arr) => arr,
-                        Err(_) => {
-                            pool_buffers.insert(name.clone(), buf);
-                            all_ok = false;
-                            break;
-                        }
-                    };
-                    if let Some(desc) = out_descs.objectForKey(&NSString::from_str(name)) {
-                        let fv = unsafe { objc2_core_ml::MLFeatureValue::featureValueWithMultiArray(&ns_arr) };
-                        if !unsafe { desc.isAllowedValue(&fv) } {
-                            drop(ns_arr);
-                            pool_buffers.insert(name.clone(), buf);
-                            all_ok = false;
-                            break;
-                        }
-                    }
-                    backed_slots.insert(
-                        name.clone(),
-                        BackedSlot {
-                            array: ns_arr,
-                            buffer: buf,
-                            shape: info.shape.clone(),
-                            dtype: info.dtype,
-                        },
+                    let needs_wrap = !matches!(
+                        &entry.cached,
+                        Some(cached) if cached.dtype == spec.dtype && cached.shape == spec.shape
                     );
+                    if needs_wrap {
+                        drop(entry.cached.take());
+                        let ns_arr = match unsafe {
+                            multi_array_borrowed(
+                                entry.buffer.non_null_void(),
+                                &spec.shape,
+                                spec.dtype,
+                            )
+                        } {
+                            Ok(arr) => arr,
+                            Err(_) => {
+                                pool_buffers.entry_insert(spec.name.clone(), entry);
+                                all_ok = false;
+                                break;
+                            }
+                        };
+                        entry.cached = Some(CachedArray {
+                            array: ns_arr,
+                            shape: spec.shape.clone(),
+                            dtype: spec.dtype,
+                            verified_model_id: None,
+                        });
+                    }
+                    let cached = entry.cached.as_mut().expect("cached array initialized");
+                    if cached.verified_model_id != Some(model_id) {
+                        let allowed = match &spec.description {
+                            Some(desc) => {
+                                let fv = unsafe {
+                                    MLFeatureValue::featureValueWithMultiArray(&cached.array)
+                                };
+                                unsafe { desc.isAllowedValue(&fv) }
+                            }
+                            None => true,
+                        };
+                        if !allowed {
+                            pool_buffers.entry_insert(spec.name.clone(), entry);
+                            all_ok = false;
+                            break;
+                        }
+                        cached.verified_model_id = Some(model_id);
+                    }
+                    backed_slots.push((spec, entry));
                 }
                 if !all_ok {
-                    for (name, slot) in backed_slots.drain() {
-                        drop(slot.array);
-                        pool_buffers.insert(name, slot.buffer);
+                    for (spec, entry) in backed_slots.drain(..) {
+                        pool_buffers.entry_insert(spec.name.clone(), entry);
                     }
                 }
             }
@@ -555,13 +670,12 @@ pub(crate) fn predict_sync(
 
         let options = unsafe { MLPredictionOptions::new() };
         if !backed_slots.is_empty() {
-            let keys: Vec<Retained<NSString>> = backed_slots
-                .keys()
-                .map(|k| NSString::from_str(k))
+            let key_refs: Vec<&NSString> =
+                backed_slots.iter().map(|(spec, _)| &*spec.ns_name).collect();
+            let val_refs: Vec<&MLMultiArray> = backed_slots
+                .iter()
+                .map(|(_, entry)| &*entry.cached.as_ref().expect("cached array present").array)
                 .collect();
-            let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
-            let val_refs: Vec<&MLMultiArray> =
-                backed_slots.values().map(|s| &*s.array).collect();
             let dict: Retained<NSDictionary<NSString, MLMultiArray>> =
                 NSDictionary::from_slices(&key_refs, &val_refs);
             let any_dict: Retained<NSDictionary<NSString, AnyObject>> =
@@ -572,66 +686,98 @@ pub(crate) fn predict_sync(
         let call_res = run_prediction(model, provider_ref, state, &options);
         match call_res {
             Ok(output_provider) => {
-                let mut result = FeatureMap::new();
                 if backed_slots.is_empty() {
-                    result = extract_feature_map(&output_provider)
+                    let map = extract_feature_map(&output_provider)
                         .map_err(CoreMLError::InvalidOutput)?;
-                } else {
-                    let mut extract_err: Option<CoreMLError> = None;
-                    for (name, slot) in backed_slots {
-                        if extract_err.is_none() {
-                            let verified = unsafe {
-                                output_provider.featureValueForName(&NSString::from_str(&name))
+                    return Ok(BackedPredictOutput::Owned(map));
+                }
+
+                // Verify every output against our backing pointer first when
+                // zero-copy mode is requested so we skip `.to_vec()` completely
+                // when all outputs land directly in `buffers`.
+                let mut verified_flags: Vec<bool> = Vec::with_capacity(backed_slots.len());
+                let mut returned_arrays: Vec<Option<Retained<MLMultiArray>>> =
+                    Vec::with_capacity(backed_slots.len());
+                let mut extract_err: Option<CoreMLError> = None;
+                let mut all_verified = true;
+
+                for (spec, entry) in &backed_slots {
+                    let returned = unsafe { output_provider.featureValueForName(&spec.ns_name) }
+                        .and_then(|fv| unsafe { fv.multiArrayValue() });
+                    match returned {
+                        Some(arr) => {
+                            let is_same = verify_backing(
+                                &arr,
+                                entry.buffer.as_ptr().cast(),
+                                &spec.shape,
+                                spec.dtype,
+                            );
+                            if !is_same {
+                                all_verified = false;
                             }
-                            .and_then(|fv| unsafe { fv.multiArrayValue() });
-                            match verified {
-                                Some(returned) => {
-                                    let is_same = verify_backing(
-                                        &returned,
-                                        slot.buffer.as_ptr().cast(),
-                                        &slot.shape,
-                                        slot.dtype,
-                                    );
-                                    let arr_res = if is_same {
-                                        ml_array_from_dense_buffer(&slot.buffer, &slot.shape)
-                                    } else {
-                                        copy_ml_array(&returned)
-                                    };
-                                    match arr_res {
-                                        Ok(arr) => {
-                                            result.insert(name.clone(), FeatureValue::MultiArray(arr));
-                                        }
-                                        Err(msg) => {
-                                            extract_err = Some(CoreMLError::InvalidOutput(msg));
-                                        }
-                                    }
-                                }
-                                None => {
-                                    extract_err = Some(CoreMLError::InvalidOutput(format!(
-                                        "prediction missing output '{name}'"
-                                    )));
-                                }
+                            verified_flags.push(is_same);
+                            returned_arrays.push(Some(arr));
+                        }
+                        None => {
+                            all_verified = false;
+                            verified_flags.push(false);
+                            returned_arrays.push(None);
+                            if extract_err.is_none() {
+                                extract_err = Some(CoreMLError::InvalidOutput(format!(
+                                    "prediction missing output '{}'",
+                                    spec.name
+                                )));
                             }
                         }
-                        // Always drop the native wrapper before returning the buffer to the pool.
-                        drop(slot.array);
-                        if let Some(pool_buffers) = buffers.as_deref_mut() {
-                            pool_buffers.insert(name, slot.buffer);
-                        }
-                    }
-                    if let Some(err) = extract_err {
-                        return Err(err);
                     }
                 }
-                Ok(result)
+
+                if zero_copy_output && extract_err.is_none() && all_verified {
+                    for (spec, entry) in backed_slots {
+                        if let Some(pool_buffers) = buffers.as_deref_mut() {
+                            pool_buffers.entry_insert(spec.name.clone(), entry);
+                        }
+                    }
+                    return Ok(BackedPredictOutput::InBuffers);
+                }
+
+                let mut result = FeatureMap::new();
+                for ((spec, entry), (is_same, returned_opt)) in backed_slots
+                    .into_iter()
+                    .zip(verified_flags.into_iter().zip(returned_arrays))
+                {
+                    if extract_err.is_none() {
+                        if let Some(returned) = returned_opt {
+                            let arr_res = if is_same {
+                                ml_array_from_dense_buffer(&entry.buffer, &spec.shape)
+                            } else {
+                                copy_ml_array(&returned)
+                            };
+                            match arr_res {
+                                Ok(arr) => {
+                                    result.insert(spec.name.clone(), FeatureValue::MultiArray(arr));
+                                }
+                                Err(msg) => {
+                                    extract_err = Some(CoreMLError::InvalidOutput(msg));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pool_buffers) = buffers.as_deref_mut() {
+                        pool_buffers.entry_insert(spec.name.clone(), entry);
+                    }
+                }
+                if let Some(err) = extract_err {
+                    return Err(err);
+                }
+                Ok(BackedPredictOutput::Owned(result))
             }
             Err(orig_err) => {
                 let native = error_from_nserror(&orig_err);
                 let had_backings = !backed_slots.is_empty();
-                for (name, slot) in backed_slots.drain() {
-                    drop(slot.array);
+                for (spec, entry) in backed_slots.drain(..) {
                     if let Some(pool_buffers) = buffers.as_deref_mut() {
-                        pool_buffers.insert(name, slot.buffer);
+                        pool_buffers.entry_insert(spec.name.clone(), entry);
                     }
                 }
                 if had_backings && native.is_backing_retryable() {
@@ -643,8 +789,9 @@ pub(crate) fn predict_sync(
                                 error = %native,
                                 "Core ML rejected output backings; fell back to copy-out prediction"
                             );
-                            return extract_feature_map(&output_provider)
-                                .map_err(CoreMLError::InvalidOutput);
+                            let map = extract_feature_map(&output_provider)
+                                .map_err(CoreMLError::InvalidOutput)?;
+                            return Ok(BackedPredictOutput::Owned(map));
                         }
                         Err(_) => return Err(CoreMLError::Native(Box::new(native))),
                     }
@@ -754,6 +901,30 @@ pub(crate) fn predict_with_timeout(
             required: "14.0",
         });
     }
+    let provider = with_pool(|| build_feature_provider(inputs))?;
+    predict_provider_with_timeout(model, provider, timeout)
+}
+
+pub(crate) fn predict_with_timeout_owned(
+    model: &MLModel,
+    inputs: FeatureMap,
+    timeout: Duration,
+) -> Result<FeatureMap, CoreMLError> {
+    if !macos_14() {
+        return Err(CoreMLError::UnsupportedOs {
+            api: "predictionFromFeatures:options:completionHandler:",
+            required: "14.0",
+        });
+    }
+    let provider = with_pool(|| build_feature_provider_owned(inputs))?;
+    predict_provider_with_timeout(model, provider, timeout)
+}
+
+fn predict_provider_with_timeout(
+    model: &MLModel,
+    provider: Retained<objc2_core_ml::MLDictionaryFeatureProvider>,
+    timeout: Duration,
+) -> Result<FeatureMap, CoreMLError> {
     struct SendMap(FeatureMap);
     unsafe impl Send for SendMap {}
 
@@ -762,7 +933,7 @@ pub(crate) fn predict_with_timeout(
     unsafe impl Sync for SendProvider {}
 
     with_pool(|| {
-        let provider = Arc::new(SendProvider(build_feature_provider(inputs, None)?));
+        let provider = Arc::new(SendProvider(provider));
         let options = unsafe { MLPredictionOptions::new() };
         let slot: PredictWaitSlot<SendMap> = Arc::new((Mutex::new(None), Condvar::new()));
         let cb_slot = Arc::clone(&slot);
@@ -837,31 +1008,55 @@ pub(crate) fn predict_batch_native(
             return Ok(Vec::new());
         }
         let batch_provider = RustBatchProvider::new(source);
-        // Never attach `outputBackings` to `predictionsFromBatch:` per MLPredictionOptions.h.
-        let options = unsafe { MLPredictionOptions::new() };
-        let result = unsafe {
-            model.predictionsFromBatch_options_error(
-                ProtocolObject::from_ref(&*batch_provider),
-                &options,
-            )
-        };
-        if let Some(source_err) = batch_provider.take_error() {
-            return Err(source_err);
-        }
-        let output_batch = result.map_err(|err| CoreMLError::Native(Box::new(error_from_nserror(&err))))?;
-        let out_count = unsafe { output_batch.count() };
-        if out_count < 0 {
-            return Err(CoreMLError::InvalidOutput(format!(
-                "Core ML returned negative batch output count: {out_count}"
-            )));
-        }
-        let mut results = Vec::with_capacity(out_count as usize);
-        for index in 0..out_count {
-            let item = unsafe { output_batch.featuresAtIndex(index) };
-            results.push(extract_feature_map(&item).map_err(CoreMLError::InvalidOutput)?);
-        }
-        Ok(results)
+        execute_batch_provider(model, &batch_provider)
     })
+}
+
+pub(crate) fn predict_batch_borrowed(
+    model: &MLModel,
+    items: &[FeatureMap],
+) -> Result<Vec<FeatureMap>, CoreMLError> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    // `_slice_guard` is declared before `with_pool` so every autoreleased
+    // `MLDictionaryFeatureProvider` holding borrowed `MLMultiArray` pointers
+    // drains before the write lock clears the slice slot.
+    let (batch_provider, _slice_guard) = unsafe { RustBatchProvider::new_borrowed(items) };
+    let res = with_pool(|| execute_batch_provider(model, &batch_provider));
+    drop(batch_provider);
+    res
+}
+
+fn execute_batch_provider(
+    model: &MLModel,
+    batch_provider: &RustBatchProvider,
+) -> Result<Vec<FeatureMap>, CoreMLError> {
+    // Never attach `outputBackings` to `predictionsFromBatch:` per MLPredictionOptions.h.
+    let options = unsafe { MLPredictionOptions::new() };
+    let result = unsafe {
+        model.predictionsFromBatch_options_error(
+            ProtocolObject::from_ref(batch_provider),
+            &options,
+        )
+    };
+    if let Some(source_err) = batch_provider.take_error() {
+        return Err(source_err);
+    }
+    let output_batch =
+        result.map_err(|err| CoreMLError::Native(Box::new(error_from_nserror(&err))))?;
+    let out_count = unsafe { output_batch.count() };
+    if out_count < 0 {
+        return Err(CoreMLError::InvalidOutput(format!(
+            "Core ML returned negative batch output count: {out_count}"
+        )));
+    }
+    let mut results = Vec::with_capacity(out_count as usize);
+    for index in 0..out_count {
+        let item = unsafe { output_batch.featuresAtIndex(index) };
+        results.push(extract_feature_map(&item).map_err(CoreMLError::InvalidOutput)?);
+    }
+    Ok(results)
 }
 
 pub(crate) fn new_state(model: &MLModel) -> Result<Retained<MLState>, CoreMLError> {

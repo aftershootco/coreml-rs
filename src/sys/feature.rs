@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -15,7 +15,8 @@ use crate::error::NativeCoreMLError;
 use crate::mlarray::MLDataType;
 use crate::sys::error::error_from_nserror;
 use crate::sys::multi_array::{
-    copy_ml_array, from_ns_data_type, ml_array_to_ns, nsarray_to_shape, numbers_to_nsarray,
+    copy_ml_array, from_ns_data_type, ml_array_into_ns, ml_array_to_ns, ml_array_to_ns_borrowed,
+    nsarray_to_shape, numbers_to_nsarray,
 };
 use crate::types::{
     ClassLabel, DictionaryConstraint, FeatureDict, FeatureKind, FeatureMap, FeatureSequence,
@@ -52,11 +53,42 @@ pub(crate) fn to_ns_feature_type(ty: FeatureType) -> MLFeatureType {
 }
 
 pub(crate) fn feature_value_to_ns(value: &FeatureValue) -> Result<Retained<MLFeatureValue>, String> {
+    if let FeatureValue::MultiArray(array) = value {
+        let ns_array = ml_array_to_ns(array)?;
+        return Ok(unsafe { MLFeatureValue::featureValueWithMultiArray(&ns_array) });
+    }
+    non_array_feature_value_to_ns(value)
+}
+
+pub(crate) fn feature_value_into_ns(value: FeatureValue) -> Result<Retained<MLFeatureValue>, String> {
+    if let FeatureValue::MultiArray(array) = value {
+        let ns_array = ml_array_into_ns(array)?;
+        return Ok(unsafe { MLFeatureValue::featureValueWithMultiArray(&ns_array) });
+    }
+    non_array_feature_value_to_ns(&value)
+}
+
+/// Converts a `FeatureValue` to `MLFeatureValue`, borrowing contiguous
+/// `MLArray` input buffers without cloning.
+///
+/// # Safety
+///
+/// Caller must ensure `value` outlives the returned `MLFeatureValue` and any
+/// Objective-C object retaining it, and that Core ML only reads from it
+/// synchronously (never pass to async `completionHandler` predictions).
+unsafe fn feature_value_to_ns_borrowed(
+    value: &FeatureValue,
+) -> Result<Retained<MLFeatureValue>, String> {
+    if let FeatureValue::MultiArray(array) = value {
+        let ns_array = ml_array_to_ns_borrowed(array)?;
+        return Ok(MLFeatureValue::featureValueWithMultiArray(&ns_array));
+    }
+    non_array_feature_value_to_ns(value)
+}
+
+fn non_array_feature_value_to_ns(value: &FeatureValue) -> Result<Retained<MLFeatureValue>, String> {
     match value {
-        FeatureValue::MultiArray(array) => {
-            let ns_array = ml_array_to_ns(array)?;
-            Ok(unsafe { MLFeatureValue::featureValueWithMultiArray(&ns_array) })
-        }
+        FeatureValue::MultiArray(_) => unreachable!("handled by caller"),
         FeatureValue::Surface(surface) => {
             if !surface.dtype().is_available_on_current_os() {
                 return Err(format!(
@@ -218,23 +250,62 @@ pub(crate) fn ns_to_feature_value(value: &MLFeatureValue) -> Result<FeatureValue
 
 pub(crate) fn build_feature_provider(
     features: &FeatureMap,
-    extra: Option<&HashMap<String, Retained<MLFeatureValue>>>,
 ) -> Result<Retained<MLDictionaryFeatureProvider>, Box<NativeCoreMLError>> {
-    let mut owned: HashMap<String, Retained<MLFeatureValue>> =
-        HashMap::with_capacity(features.len() + extra.map_or(0, HashMap::len));
+    let mut keys: Vec<Retained<NSString>> = Vec::with_capacity(features.len());
+    let mut vals: Vec<Retained<MLFeatureValue>> = Vec::with_capacity(features.len());
     for (name, value) in features {
         let ns_value =
             feature_value_to_ns(value).map_err(|e| Box::new(NativeCoreMLError::bridge(&e)))?;
-        owned.insert(name.clone(), ns_value);
+        keys.push(NSString::from_str(name));
+        vals.push(ns_value);
     }
-    if let Some(extra) = extra {
-        for (name, value) in extra {
-            owned.insert(name.clone(), value.clone());
-        }
+    finish_feature_provider(&keys, &vals)
+}
+
+/// Builds an `MLDictionaryFeatureProvider` by consuming `features` and moving
+/// contiguous `MLArray` backing buffers without copying.
+pub(crate) fn build_feature_provider_owned(
+    features: FeatureMap,
+) -> Result<Retained<MLDictionaryFeatureProvider>, Box<NativeCoreMLError>> {
+    let mut keys: Vec<Retained<NSString>> = Vec::with_capacity(features.len());
+    let mut vals: Vec<Retained<MLFeatureValue>> = Vec::with_capacity(features.len());
+    for (name, value) in features {
+        let ns_value =
+            feature_value_into_ns(value).map_err(|e| Box::new(NativeCoreMLError::bridge(&e)))?;
+        keys.push(NSString::from_str(&name));
+        vals.push(ns_value);
     }
-    let keys: Vec<Retained<NSString>> = owned.keys().map(|k| NSString::from_str(k)).collect();
+    finish_feature_provider(&keys, &vals)
+}
+
+/// Builds an `MLDictionaryFeatureProvider` in a single pass, borrowing
+/// contiguous `MLArray` buffers without cloning tensor data.
+///
+/// # Safety
+///
+/// Caller must ensure `features` remains alive and unmutated until the returned
+/// provider (and every Objective-C object retaining it) is dropped, and only use
+/// it with synchronous Core ML prediction calls.
+pub(crate) unsafe fn build_feature_provider_borrowed(
+    features: &FeatureMap,
+) -> Result<Retained<MLDictionaryFeatureProvider>, Box<NativeCoreMLError>> {
+    let mut keys: Vec<Retained<NSString>> = Vec::with_capacity(features.len());
+    let mut vals: Vec<Retained<MLFeatureValue>> = Vec::with_capacity(features.len());
+    for (name, value) in features {
+        let ns_value = feature_value_to_ns_borrowed(value)
+            .map_err(|e| Box::new(NativeCoreMLError::bridge(&e)))?;
+        keys.push(NSString::from_str(name));
+        vals.push(ns_value);
+    }
+    finish_feature_provider(&keys, &vals)
+}
+
+fn finish_feature_provider(
+    keys: &[Retained<NSString>],
+    vals: &[Retained<MLFeatureValue>],
+) -> Result<Retained<MLDictionaryFeatureProvider>, Box<NativeCoreMLError>> {
     let key_refs: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
-    let val_refs: Vec<&MLFeatureValue> = owned.values().map(|v| &**v).collect();
+    let val_refs: Vec<&MLFeatureValue> = vals.iter().map(|v| &**v).collect();
     let dict: Retained<NSDictionary<NSString, MLFeatureValue>> =
         NSDictionary::from_slices(&key_refs, &val_refs);
     let any_dict: Retained<NSDictionary<NSString, AnyObject>> =

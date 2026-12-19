@@ -139,6 +139,10 @@ pub enum BatchErrorPolicy {
 /// Per-prediction options for single and batch inference.
 #[derive(Clone, Debug)]
 pub struct PredictOptions {
+    /// Enables `outputBackings` reuse on `predict_with_buffers` and
+    /// `predict_into_buffers` when all outputs have statically fixed shapes.
+    /// Ignored by `predict()` because it always returns owned `FeatureMap`s
+    /// (avoiding an extra bounce copy through a staging buffer).
     pub use_output_backings: bool,
     pub timeout: Option<Duration>,
     pub max_batch_size: Option<usize>,

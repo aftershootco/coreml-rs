@@ -3,7 +3,7 @@ use ndarray::{concatenate, Array, Axis, Dim, IxDynImpl, Slice};
 use crate::error::CoreMLError;
 use crate::mlarray::{MLArray, MLDataType};
 use crate::options::{BatchErrorPolicy, PredictOptions};
-use crate::sys::model::predict_batch_native;
+use crate::sys::model::{predict_batch_borrowed, OutputMeta};
 use crate::types::{FeatureKind, FeatureMap, FeatureValue, ModelDescription, ShapeConstraint};
 use objc2_core_ml::MLModel;
 
@@ -21,25 +21,10 @@ pub trait BatchDataSource: Send + Sync {
     fn item(&self, index: usize) -> Result<FeatureMap, CoreMLError>;
 }
 
-struct SliceBatchSource {
-    items: Vec<FeatureMap>,
-}
-
-impl BatchDataSource for SliceBatchSource {
-    fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    fn item(&self, index: usize) -> Result<FeatureMap, CoreMLError> {
-        self.items
-            .get(index)
-            .cloned()
-            .ok_or_else(|| CoreMLError::InvalidInput(format!("batch index {index} out of bounds")))
-    }
-}
-
 pub(crate) fn run_batch_with_policy(
     model: &MLModel,
+    model_id: u64,
+    output_meta: &OutputMeta,
     description: &ModelDescription,
     items: &[FeatureMap],
     opts: &PredictOptions,
@@ -54,7 +39,9 @@ pub(crate) fn run_batch_with_policy(
     let mut all_outputs = Vec::with_capacity(items.len());
     for chunk in items.chunks(chunk_size) {
         if opts.prefer_stacked_batch {
-            if let Some(stacked_res) = try_stacked_predict(model, description, chunk, opts) {
+            if let Some(stacked_res) =
+                try_stacked_predict(model, model_id, output_meta, description, chunk, opts)
+            {
                 match stacked_res {
                     Ok(mut out) => {
                         all_outputs.append(&mut out);
@@ -63,7 +50,16 @@ pub(crate) fn run_batch_with_policy(
                     Err(err) if opts.batch_error_policy == BatchErrorPolicy::FailFast => {
                         return Err(err);
                     }
-                    Err(_) => {}
+                    Err(err) => {
+                        // Do not re-run the entire failing chunk a second time via
+                        // `execute_chunk`; recover directly via per-item or bisected calls.
+                        let mut recovered =
+                            recover_failed_chunk(model, chunk, err, opts.batch_error_policy)?
+                                .into_iter()
+                                .collect::<Result<Vec<_>, _>>()?;
+                        all_outputs.append(&mut recovered);
+                        continue;
+                    }
                 }
             }
         }
@@ -75,6 +71,9 @@ pub(crate) fn run_batch_with_policy(
 
 pub(crate) fn run_batch_partial(
     model: &MLModel,
+    model_id: u64,
+    output_meta: &OutputMeta,
+    description: &ModelDescription,
     items: &[FeatureMap],
     opts: &PredictOptions,
 ) -> Vec<Result<FeatureMap, CoreMLError>> {
@@ -87,29 +86,49 @@ pub(crate) fn run_batch_partial(
         .unwrap_or(items.len());
     let mut results = Vec::with_capacity(items.len());
     for chunk in items.chunks(chunk_size) {
+        if opts.prefer_stacked_batch {
+            if let Some(stacked_res) =
+                try_stacked_predict(model, model_id, output_meta, description, chunk, opts)
+            {
+                match stacked_res {
+                    Ok(outputs) => {
+                        results.extend(outputs.into_iter().map(Ok));
+                        continue;
+                    }
+                    Err(err) => {
+                        if opts.batch_error_policy == BatchErrorPolicy::FailFast {
+                            results.push(Err(err));
+                            return results;
+                        }
+                        results.extend(recover_failed_chunk_partial(
+                            model,
+                            chunk,
+                            err,
+                            opts.batch_error_policy,
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
         match run_native_chunk(model, chunk) {
             Ok(outputs) => {
                 for out in outputs {
                     results.push(Ok(out));
                 }
             }
-            Err(err) => match opts.batch_error_policy {
-                BatchErrorPolicy::FailFast => {
+            Err(err) => {
+                if opts.batch_error_policy == BatchErrorPolicy::FailFast {
                     results.push(Err(err));
                     return results;
                 }
-                BatchErrorPolicy::RetryIndividually => {
-                    for item in chunk {
-                        match run_native_chunk(model, std::slice::from_ref(item)) {
-                            Ok(mut out) => results.push(Ok(out.remove(0))),
-                            Err(item_err) => results.push(Err(item_err)),
-                        }
-                    }
-                }
-                BatchErrorPolicy::ChunkAndRetry => {
-                    bisect_chunk(model, chunk, &mut results);
-                }
-            },
+                results.extend(recover_failed_chunk_partial(
+                    model,
+                    chunk,
+                    err,
+                    opts.batch_error_policy,
+                ));
+            }
         }
     }
     results
@@ -125,21 +144,55 @@ fn execute_chunk(
         Err(err) => match policy {
             BatchErrorPolicy::FailFast => Err(err),
             BatchErrorPolicy::RetryIndividually | BatchErrorPolicy::ChunkAndRetry => {
-                let mut partials = Vec::with_capacity(chunk.len());
-                if policy == BatchErrorPolicy::RetryIndividually {
-                    for item in chunk {
-                        match run_native_chunk(model, std::slice::from_ref(item)) {
-                            Ok(mut out) => partials.push(Ok(out.remove(0))),
-                            Err(e) => partials.push(Err(e)),
-                        }
-                    }
-                } else {
-                    bisect_chunk(model, chunk, &mut partials);
-                }
-                partials.into_iter().collect()
+                recover_failed_chunk(model, chunk, err, policy)?
+                    .into_iter()
+                    .collect()
             }
         },
     }
+}
+
+fn recover_failed_chunk(
+    model: &MLModel,
+    chunk: &[FeatureMap],
+    chunk_err: CoreMLError,
+    policy: BatchErrorPolicy,
+) -> Result<Vec<Result<FeatureMap, CoreMLError>>, CoreMLError> {
+    Ok(recover_failed_chunk_partial(
+        model, chunk, chunk_err, policy,
+    ))
+}
+
+fn recover_failed_chunk_partial(
+    model: &MLModel,
+    chunk: &[FeatureMap],
+    chunk_err: CoreMLError,
+    policy: BatchErrorPolicy,
+) -> Vec<Result<FeatureMap, CoreMLError>> {
+    let mut partials = Vec::with_capacity(chunk.len());
+    match policy {
+        BatchErrorPolicy::FailFast => partials.push(Err(chunk_err)),
+        BatchErrorPolicy::RetryIndividually => {
+            for item in chunk {
+                match run_native_chunk(model, std::slice::from_ref(item)) {
+                    Ok(mut out) => partials.push(Ok(out.remove(0))),
+                    Err(e) => partials.push(Err(e)),
+                }
+            }
+        }
+        BatchErrorPolicy::ChunkAndRetry => match split_for_bisect(chunk.len()) {
+            None => partials.push(Err(chunk_err)),
+            Some(mid) => {
+                bisect_chunk(model, &chunk[..mid], &mut partials);
+                bisect_chunk(model, &chunk[mid..], &mut partials);
+            }
+        },
+    }
+    partials
+}
+
+fn split_for_bisect(len: usize) -> Option<usize> {
+    (len > 1).then_some(len / 2)
 }
 
 fn bisect_chunk(
@@ -156,23 +209,18 @@ fn bisect_chunk(
                 out.push(Ok(item));
             }
         }
-        Err(err) => {
-            if chunk.len() == 1 {
-                out.push(Err(err));
-            } else {
-                let mid = chunk.len() / 2;
+        Err(err) => match split_for_bisect(chunk.len()) {
+            None => out.push(Err(err)),
+            Some(mid) => {
                 bisect_chunk(model, &chunk[..mid], out);
                 bisect_chunk(model, &chunk[mid..], out);
             }
-        }
+        },
     }
 }
 
 fn run_native_chunk(model: &MLModel, chunk: &[FeatureMap]) -> Result<Vec<FeatureMap>, CoreMLError> {
-    let source = Box::new(SliceBatchSource {
-        items: chunk.to_vec(),
-    });
-    predict_batch_native(model, source)
+    predict_batch_borrowed(model, chunk)
 }
 
 /// Attempts the dynamic-batch stacking fast path when every input and output is
@@ -180,6 +228,8 @@ fn run_native_chunk(model: &MLModel, chunk: &[FeatureMap]) -> Result<Vec<Feature
 /// and all items share identical trailing shapes and dtypes.
 fn try_stacked_predict(
     model: &MLModel,
+    model_id: u64,
+    output_meta: &OutputMeta,
     description: &ModelDescription,
     items: &[FeatureMap],
     opts: &PredictOptions,
@@ -202,14 +252,11 @@ fn try_stacked_predict(
                     return None;
                 }
             }
-            ShapeConstraint::Enumerated(shapes) => {
-                let candidate = shapes
-                    .iter()
-                    .filter(|s| !s.is_empty() && s[0] >= items.len())
-                    .map(|s| s[0])
-                    .min()?;
-                candidate
-            }
+            ShapeConstraint::Enumerated(shapes) => shapes
+                .iter()
+                .filter(|s| !s.is_empty() && s[0] >= items.len())
+                .map(|s| s[0])
+                .min()?,
             _ => return None,
         };
         padded_batch = padded_batch.max(allowed_batch);
@@ -227,8 +274,8 @@ fn try_stacked_predict(
         let FeatureKind::MultiArray(info) = &spec.kind else {
             return None;
         };
-        let mut arrays = Vec::with_capacity(padded_batch);
-        let mut trailing_shape: Option<Vec<usize>> = None;
+        let mut arrays: Vec<&MLArray> = Vec::with_capacity(padded_batch);
+        let mut trailing_shape: Option<&[usize]> = None;
         let mut dtype: Option<MLDataType> = None;
         for item in items {
             let FeatureValue::MultiArray(arr) = item.get(name)? else {
@@ -238,9 +285,9 @@ fn try_stacked_predict(
             if shape.is_empty() || shape[0] != 1 {
                 return None;
             }
-            let tail = shape[1..].to_vec();
-            if let Some(expected_tail) = &trailing_shape {
-                if &tail != expected_tail {
+            let tail = &shape[1..];
+            if let Some(expected_tail) = trailing_shape {
+                if tail != expected_tail {
                     return None;
                 }
             } else {
@@ -253,20 +300,20 @@ fn try_stacked_predict(
             } else {
                 dtype = Some(arr.dtype());
             }
-            arrays.push(arr.clone());
+            arrays.push(arr);
         }
         let target_shape = {
             let mut s = vec![padded_batch];
-            s.extend_from_slice(trailing_shape.as_ref()?);
+            s.extend_from_slice(trailing_shape?);
             s
         };
         if !info.accepts_shape(&target_shape) {
             return None;
         }
-        // Pad with clones of the last element when an enumerated batch size rounds up.
-        if let Some(last) = arrays.last().cloned() {
+        // Pad with references to the last element when an enumerated batch size rounds up.
+        if let Some(&last) = arrays.last() {
             while arrays.len() < padded_batch {
-                arrays.push(last.clone());
+                arrays.push(last);
             }
         }
         let stacked = match stack_arrays(&arrays) {
@@ -278,7 +325,8 @@ fn try_stacked_predict(
 
     let stacked_out = match crate::sys::model::predict_sync(
         model,
-        description,
+        model_id,
+        output_meta,
         &stacked_inputs,
         None,
         None,
@@ -329,7 +377,7 @@ fn validate_stacked_outputs(description: &ModelDescription, padded_batch: usize)
     })
 }
 
-fn stack_arrays(arrays: &[MLArray]) -> Result<MLArray, CoreMLError> {
+fn stack_arrays(arrays: &[&MLArray]) -> Result<MLArray, CoreMLError> {
     let first = arrays
         .first()
         .ok_or_else(|| CoreMLError::InvalidInput("cannot stack empty slice".into()))?;
@@ -337,7 +385,7 @@ fn stack_arrays(arrays: &[MLArray]) -> Result<MLArray, CoreMLError> {
         MLDataType::F64 => {
             let views: Vec<_> = arrays
                 .iter()
-                .map(|a| match a {
+                .map(|a| match *a {
                     MLArray::Float64Array(v) => Ok(v.view()),
                     other => Err(CoreMLError::InvalidInput(format!(
                         "heterogeneous dtype in stacked batch: expected f64, got {}",
@@ -352,7 +400,7 @@ fn stack_arrays(arrays: &[MLArray]) -> Result<MLArray, CoreMLError> {
         MLDataType::F32 => {
             let views: Vec<_> = arrays
                 .iter()
-                .map(|a| match a {
+                .map(|a| match *a {
                     MLArray::Float32Array(v) => Ok(v.view()),
                     other => Err(CoreMLError::InvalidInput(format!(
                         "heterogeneous dtype in stacked batch: expected f32, got {}",
@@ -367,7 +415,7 @@ fn stack_arrays(arrays: &[MLArray]) -> Result<MLArray, CoreMLError> {
         MLDataType::F16 => {
             let views: Vec<_> = arrays
                 .iter()
-                .map(|a| match a {
+                .map(|a| match *a {
                     MLArray::Float16Array(v) => Ok(v.view()),
                     other => Err(CoreMLError::InvalidInput(format!(
                         "heterogeneous dtype in stacked batch: expected f16, got {}",
@@ -382,7 +430,7 @@ fn stack_arrays(arrays: &[MLArray]) -> Result<MLArray, CoreMLError> {
         MLDataType::I32 => {
             let views: Vec<_> = arrays
                 .iter()
-                .map(|a| match a {
+                .map(|a| match *a {
                     MLArray::Int32Array(v) => Ok(v.view()),
                     other => Err(CoreMLError::InvalidInput(format!(
                         "heterogeneous dtype in stacked batch: expected i32, got {}",
@@ -397,7 +445,7 @@ fn stack_arrays(arrays: &[MLArray]) -> Result<MLArray, CoreMLError> {
         MLDataType::I8 => {
             let views: Vec<_> = arrays
                 .iter()
-                .map(|a| match a {
+                .map(|a| match *a {
                     MLArray::Int8Array(v) => Ok(v.view()),
                     other => Err(CoreMLError::InvalidInput(format!(
                         "heterogeneous dtype in stacked batch: expected i8, got {}",
@@ -451,7 +499,7 @@ mod tests {
     fn stack_and_unstack_round_trip_f32_and_f16() {
         let a = MLArray::from(Array::from_shape_vec(vec![1, 3], vec![1.0_f32, 2.0, 3.0]).unwrap());
         let b = MLArray::from(Array::from_shape_vec(vec![1, 3], vec![4.0_f32, 5.0, 6.0]).unwrap());
-        let stacked = stack_arrays(&[a, b]).unwrap();
+        let stacked = stack_arrays(&[&a, &b]).unwrap();
         assert_eq!(stacked.shape(), &[2, 3]);
         let parts = unstack_array(&stacked, 2).unwrap();
         assert_eq!(parts[0].shape(), &[1, 3]);
@@ -466,7 +514,7 @@ mod tests {
 
         let h0 = MLArray::from(Array::from_shape_vec(vec![1, 2], vec![f16::from_f32(1.0), f16::from_f32(2.0)]).unwrap());
         let h1 = MLArray::from(Array::from_shape_vec(vec![1, 2], vec![f16::from_f32(3.0), f16::from_f32(4.0)]).unwrap());
-        let hstacked = stack_arrays(&[h0, h1]).unwrap();
+        let hstacked = stack_arrays(&[&h0, &h1]).unwrap();
         assert_eq!(hstacked.shape(), &[2, 2]);
     }
 
@@ -541,5 +589,13 @@ mod tests {
             },
         );
         assert!(!validate_stacked_outputs(&desc, 4));
+    }
+
+    #[test]
+    fn split_for_bisect_never_retries_single_or_empty_chunk() {
+        assert_eq!(split_for_bisect(0), None);
+        assert_eq!(split_for_bisect(1), None);
+        assert_eq!(split_for_bisect(2), Some(1));
+        assert_eq!(split_for_bisect(5), Some(2));
     }
 }

@@ -29,7 +29,7 @@ pub use error::{
 };
 pub use mlarray::{MLArray, MLArrayTypeError, MLDataType};
 pub use mlmodel::{CoreMLModelOptions, CoreMLModelWithState};
-pub use model::{CoreMLModel, ModelState};
+pub use model::{BackedPredictOutput, CoreMLModel, ModelState};
 pub use options::{
     BatchErrorPolicy, CacheConfig, ComputePlatform, FallbackPolicy, ModelOptions, PredictOptions,
     ReshapeFrequency, SpecializationStrategy,

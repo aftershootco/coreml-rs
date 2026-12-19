@@ -169,7 +169,6 @@ impl CoreMLBatchModelWithState {
 #[derive(Debug)]
 pub struct CoreMLBatchModel {
     model: BatchModel,
-    outputs: HashMap<String, (&'static str, Vec<usize>)>,
     input_constraints: HashMap<String, ShapeConstraintSpec>,
     output_specs: Vec<OutputSpec>,
     described: bool,
@@ -192,7 +191,6 @@ impl CoreMLBatchModel {
         Self {
             model: model_with_path_batch(path, info.opts.compute_platform, compiled)
                 .with_function_name(info.opts.function_name),
-            outputs: Default::default(),
             input_constraints: Default::default(),
             output_specs: Default::default(),
             described: false,
@@ -209,7 +207,6 @@ impl CoreMLBatchModel {
                 model: unsafe {
                     modelWithAssetsBatch(std::ptr::null_mut(), -1, info.opts.compute_platform)
                 },
-                outputs: Default::default(),
                 input_constraints: Default::default(),
                 output_specs: Default::default(),
                 described: false,
@@ -220,7 +217,6 @@ impl CoreMLBatchModel {
         let coreml_model = Self {
             model: unsafe { modelWithAssetsBatch(buf.as_mut_ptr(), len, info.opts.compute_platform) }
                 .with_function_name(info.opts.function_name),
-            outputs: Default::default(),
             input_constraints: Default::default(),
             output_specs: Default::default(),
             described: false,
@@ -237,7 +233,6 @@ impl CoreMLBatchModel {
         Self {
             model: modelWithPackageBatch(spec, blobs, info.opts.compute_platform)
                 .with_function_name(info.opts.function_name),
-            outputs: Default::default(),
             input_constraints: Default::default(),
             output_specs: Default::default(),
             described: false,
@@ -304,25 +299,16 @@ impl CoreMLBatchModel {
 
     pub fn predict(&mut self) -> Result<MLBatchModelOutput, CoreMLError> {
         self.ensure_described();
-        self.outputs.clear();
         for spec in &self.output_specs {
-            match spec.dtype {
-                "f32" => {
-                    self.outputs
-                        .insert(spec.name.clone(), ("f32", spec.shape.clone()));
-                }
-                _ => {
-                    self.model.clear_inputs();
-                    self.outputs.clear();
-                    return Err(CoreMLError::UnknownErrorStatic(
-                        "non-f32 output types are not supported (yet)!",
-                    ));
-                }
+            if spec.dtype != "f32" {
+                self.model.clear_inputs();
+                return Err(CoreMLError::UnknownErrorStatic(
+                    "non-f32 output types are not supported (yet)!",
+                ));
             }
         }
 
         let output = self.model.predict();
-        self.outputs.clear();
         if let Some(err) = output.getError() {
             return Err(CoreMLError::UnknownError(err));
         }

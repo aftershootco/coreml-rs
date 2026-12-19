@@ -6,11 +6,16 @@
 #[cfg(not(target_os = "macos"))]
 compile_error!("coreml-rs only supports macOS");
 
+pub mod error;
 pub mod ffi;
 pub mod mlarray;
 pub mod mlbatchmodel;
 pub mod mlmodel;
+pub mod options;
 
 // re-exports
-pub use ffi::ComputePlatform;
+pub use options::{
+    BatchErrorPolicy, CacheConfig, ComputePlatform, FallbackPolicy, ModelOptions, PredictOptions,
+    ReshapeFrequency, SpecializationStrategy,
+};
 pub use mlmodel::{CoreMLModelOptions, CoreMLModelWithState};

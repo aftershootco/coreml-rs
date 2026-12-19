@@ -14,6 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub use crate::error::NativeCoreMLError;
 pub use crate::ffi::MLModelOutput;
 
 use thiserror::Error;
@@ -52,63 +53,6 @@ pub enum CoreMLError {
         model: CoreMLBatchModelWithState,
     },
 }
-
-/// Core ML diagnostics captured from `NSError`.
-#[derive(Debug, Clone)]
-pub struct NativeCoreMLError {
-    pub domain: String,
-    pub code: i64,
-    pub description: String,
-    pub failure_reason: Option<String>,
-    pub recovery_suggestion: Option<String>,
-    pub debug_description: Option<String>,
-    pub underlying_errors: Vec<NativeCoreMLError>,
-}
-
-impl NativeCoreMLError {
-    pub(crate) fn bridge(description: &str) -> Self {
-        Self {
-            domain: "coreml-rs".into(),
-            code: -1,
-            description: description.into(),
-            failure_reason: None,
-            recovery_suggestion: None,
-            debug_description: None,
-            underlying_errors: Vec::new(),
-        }
-    }
-
-    fn fmt_with_chain(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({}): {}", self.domain, self.code, self.description)?;
-        if let Some(reason) = &self.failure_reason {
-            write!(f, " [reason: {reason}]")?;
-        }
-        if let Some(suggestion) = &self.recovery_suggestion {
-            write!(f, " [recovery: {suggestion}]")?;
-        }
-        if let Some(debug) = &self.debug_description {
-            write!(f, " [debug: {debug}]")?;
-        }
-        if !self.underlying_errors.is_empty() {
-            write!(f, "; caused by: ")?;
-            for (index, underlying) in self.underlying_errors.iter().enumerate() {
-                if index > 0 {
-                    write!(f, " | ")?;
-                }
-                underlying.fmt_with_chain(f)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Display for NativeCoreMLError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.fmt_with_chain(f)
-    }
-}
-
-impl std::error::Error for NativeCoreMLError {}
 
 #[derive(Default, Clone)]
 pub struct CoreMLModelOptions {

@@ -30,8 +30,9 @@ use objc2_foundation::{
     NSMultipleUnderlyingErrorsKey, NSNumber, NSString, NSUnderlyingErrorKey, NSURL,
 };
 
+use crate::error::{MLModelErrorCode, NativeCoreMLError};
 use crate::mlarray::MLArray;
-use crate::mlmodel::NativeCoreMLError;
+pub use crate::options::ComputePlatform;
 
 const MAX_ERROR_DEPTH: usize = 8;
 
@@ -69,27 +70,12 @@ fn compile_model_at_url(model_url: &NSURL) -> Result<Retained<NSURL>, NativeCore
     Ok(url)
 }
 
-/// The compute units a CoreML model is allowed to run on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ComputePlatform {
-    Cpu,
-    CpuAndANE,
-    /// Matches the historical default: CPU + GPU, leaving the ANE out of the
-    /// default path because it is opt-in on Apple silicon.
-    #[default]
-    CpuAndGpu,
-    /// Allows Core ML to schedule work across CPU, GPU, and Neural Engine.
-    All,
-}
-
-impl ComputePlatform {
-    fn compute_units(self) -> MLComputeUnits {
-        match self {
-            ComputePlatform::Cpu => MLComputeUnits::CPUOnly,
-            ComputePlatform::CpuAndANE => MLComputeUnits::CPUAndNeuralEngine,
-            ComputePlatform::CpuAndGpu => MLComputeUnits::CPUAndGPU,
-            ComputePlatform::All => MLComputeUnits::All,
-        }
+fn compute_units_for(platform: ComputePlatform) -> MLComputeUnits {
+    match platform {
+        ComputePlatform::Cpu => MLComputeUnits::CPUOnly,
+        ComputePlatform::CpuAndANE => MLComputeUnits::CPUAndNeuralEngine,
+        ComputePlatform::CpuAndGpu => MLComputeUnits::CPUAndGPU,
+        ComputePlatform::All => MLComputeUnits::All,
     }
 }
 
@@ -803,7 +789,7 @@ impl Model {
             model: None,
             inputs: HashMap::new(),
             outputs: HashMap::new(),
-            compute_units: compute.compute_units(),
+            compute_units: compute_units_for(compute),
             function_name: None,
             backings_unsupported: false,
             load_error: None,
@@ -855,7 +841,10 @@ impl Model {
             };
             let data = NSData::from_vec(buffer);
             match MLModelAsset::modelAssetWithSpecificationData_error(&data) {
-                Ok(asset) => model.model_asset = Some(asset),
+                Ok(asset) => {
+                    model.model_asset = Some(asset);
+                    model.package_data.push(data);
+                }
                 Err(err) => {
                     let native = error_from_nserror(&err);
                     log(&format!("failed to read model specification: {native}"));
@@ -1317,6 +1306,10 @@ impl Model {
                 }
                 Err(orig_err) => {
                     drop(pending_outputs);
+                    let native_orig = error_from_nserror(&orig_err);
+                    if !native_orig.is_backing_retryable() {
+                        return ModelOutput::failed(native_orig);
+                    }
                     let fallback_options = unsafe { MLPredictionOptions::new() };
                     match unsafe {
                         model.predictionFromFeatures_options_error(
@@ -1333,7 +1326,7 @@ impl Model {
                                 error: None,
                             };
                         }
-                        Err(_) => return ModelOutput::failed(error_from_nserror(&orig_err)),
+                        Err(_) => return ModelOutput::failed(native_orig),
                     }
                 }
             }
@@ -1432,7 +1425,7 @@ impl BatchModel {
             package_data: Vec::new(),
             model: None,
             inputs: Vec::new(),
-            compute_units: compute.compute_units(),
+            compute_units: compute_units_for(compute),
             function_name: None,
             load_error: None,
         }
@@ -1478,7 +1471,10 @@ impl BatchModel {
             };
             let data = NSData::from_vec(buffer);
             match MLModelAsset::modelAssetWithSpecificationData_error(&data) {
-                Ok(asset) => model.model_asset = Some(asset),
+                Ok(asset) => {
+                    model.model_asset = Some(asset);
+                    model.package_data.push(data);
+                }
                 Err(err) => {
                     let native = error_from_nserror(&err);
                     log(&format!("failed to read model specification: {native}"));
@@ -1948,15 +1944,20 @@ fn compile_model(package: &Path) -> Result<PathBuf, NativeCoreMLError> {
     Ok(url_pathbuf(&compiled))
 }
 
-/// Moves `compiled` into place, never removing the existing model before its
-/// replacement is available.
-fn persist_compiled(compiled: &Path, destination: &Path) -> Result<(), String> {
+fn ensure_parent_dir(destination: &Path) -> Result<(), String> {
     if let Some(parent) = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
+    Ok(())
+}
+
+/// Moves `compiled` into place, never removing the existing model before its
+/// replacement is available.
+fn persist_compiled(compiled: &Path, destination: &Path) -> Result<(), String> {
+    ensure_parent_dir(destination)?;
     if std::fs::symlink_metadata(destination).is_err() {
         return move_path(compiled, destination);
     }
@@ -2186,9 +2187,12 @@ fn error_from_nserror_inner(error: &NSError, depth: usize) -> NativeCoreMLError 
         }
     }
 
+    let ml_code = (domain == "com.apple.CoreML").then(|| MLModelErrorCode::from_raw(code));
+
     NativeCoreMLError {
         domain,
         code,
+        ml_code,
         description,
         failure_reason,
         recovery_suggestion,
@@ -2620,8 +2624,7 @@ mod tests {
         assert_eq!(std::fs::read(dest.join("weights.bin")).unwrap(), b"ok");
 
         // Bare relative filename has empty parent `""` and must not fail create_dir_all.
-        let bare = Path::new("bare_test.mlmodelc");
-        assert_eq!(bare.parent().filter(|p| !p.as_os_str().is_empty()), None);
+        ensure_parent_dir(Path::new("bare_test.mlmodelc")).unwrap();
     }
 
     #[test]

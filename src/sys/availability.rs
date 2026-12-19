@@ -1,8 +1,82 @@
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
 use objc2::rc::autoreleasepool;
+
+use crate::error::NativeCoreMLError;
 
 /// Wraps a Core ML / Objective-C call in an autorelease pool.
 pub(crate) fn with_pool<T>(f: impl FnOnce() -> T) -> T {
     autoreleasepool(|_pool| f())
+}
+
+pub(crate) type AsyncSlot<T> = Arc<(Mutex<Option<Result<T, Box<NativeCoreMLError>>>>, Condvar)>;
+
+pub(crate) enum WaitOutcome<T> {
+    Ready(T),
+    TimedOut,
+    Poisoned,
+}
+
+/// Shared `Condvar::wait_timeout` helper for async Core ML completion handlers.
+pub(crate) fn wait_slot_generic<T>(
+    state: &Arc<(Mutex<Option<T>>, Condvar)>,
+    timeout: Option<Duration>,
+) -> WaitOutcome<T> {
+    let (lock, cvar) = &**state;
+    let Ok(mut guard) = lock.lock() else {
+        return WaitOutcome::Poisoned;
+    };
+    match timeout {
+        Some(limit) => {
+            let deadline = Instant::now() + limit;
+            loop {
+                if let Some(val) = guard.take() {
+                    return WaitOutcome::Ready(val);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return WaitOutcome::TimedOut;
+                }
+                let Ok((next_guard, wait_res)) = cvar.wait_timeout(guard, remaining) else {
+                    return WaitOutcome::Poisoned;
+                };
+                guard = next_guard;
+                if let Some(val) = guard.take() {
+                    return WaitOutcome::Ready(val);
+                }
+                if wait_res.timed_out() {
+                    return WaitOutcome::TimedOut;
+                }
+            }
+        }
+        None => loop {
+            if let Some(val) = guard.take() {
+                return WaitOutcome::Ready(val);
+            }
+            let Ok(next_guard) = cvar.wait(guard) else {
+                return WaitOutcome::Poisoned;
+            };
+            guard = next_guard;
+        },
+    }
+}
+
+pub(crate) fn wait_for_slot<T>(
+    state: &AsyncSlot<T>,
+    timeout: Option<Duration>,
+    label: &str,
+) -> Result<T, Box<NativeCoreMLError>> {
+    match wait_slot_generic(state, timeout) {
+        WaitOutcome::Ready(res) => res,
+        WaitOutcome::TimedOut => Err(Box::new(NativeCoreMLError::bridge(&format!(
+            "{label} timed out after {:?}",
+            timeout.unwrap_or_default()
+        )))),
+        WaitOutcome::Poisoned => Err(Box::new(NativeCoreMLError::bridge(&format!(
+            "{label} lock poisoned"
+        )))),
+    }
 }
 
 pub(crate) fn macos_12_0() -> bool {

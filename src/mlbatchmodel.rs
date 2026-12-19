@@ -91,11 +91,14 @@ impl CoreMLBatchModelWithState {
     }
 
     pub fn unload(self) -> Result<Self, CoreMLError> {
-        if let Self::Loaded(model, info, loader) = self {
+        if let Self::Loaded(mut model, info, loader) = self {
             let next_loader = match loader {
                 CoreMLModelLoader::ModelPath(path) => match model.inner.compiled_path() {
                     Some(compiled) if compiled.exists() => {
-                        CoreMLModelLoader::CompiledPath(compiled.to_path_buf())
+                        match model.inner.detach_compiled_path() {
+                            Some(detached) => CoreMLModelLoader::CompiledPath(detached),
+                            None => CoreMLModelLoader::ModelPath(path),
+                        }
                     }
                     _ => CoreMLModelLoader::ModelPath(path),
                 },

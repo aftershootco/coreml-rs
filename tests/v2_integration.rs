@@ -428,6 +428,7 @@ fn cache_pool_buffers_timeout_fallback_and_compute_plan() {
         cache: Some(CacheConfig {
             dir: tmp.path().join("cache"),
             max_entries: Some(4),
+            ..Default::default()
         }),
         load_timeout: Some(Duration::from_secs(10)),
         ..Default::default()
@@ -435,6 +436,46 @@ fn cache_pool_buffers_timeout_fallback_and_compute_plan() {
 
     let model = Arc::new(CoreMLModel::load_path(v2("affine_f32.mlmodel"), &opts).unwrap());
     assert!(model.compiled_path().is_some());
+    // Lazy functionNames: not eagerly fetched during load, cached on first call.
+    assert!(model.description().function_names.is_empty());
+    let fns_first = model.function_names().to_vec();
+    let fns_second = model.function_names();
+    assert_eq!(fns_first, fns_second);
+
+    // Uncached load_path cleans up its temporary `.mlmodelc` on drop, while
+    // load_compiled never deletes a caller-owned `.mlmodelc`.
+    let temp_compiled = {
+        let uncached = CoreMLModel::load_path(
+            v2("affine_f32.mlmodel"),
+            &ModelOptions {
+                compute_platform: ComputePlatform::Cpu,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        uncached.compiled_path().unwrap().to_path_buf()
+    };
+    assert!(
+        !temp_compiled.exists(),
+        "uncached temp .mlmodelc should be removed on Drop: {}",
+        temp_compiled.display()
+    );
+    let owned_dir = tmp.path().join("owned_affine.mlmodelc");
+    CoreMLModel::compile_to(v2("affine_f32.mlmodel"), &owned_dir).unwrap();
+    {
+        let _owned_model = CoreMLModel::load_compiled(
+            &owned_dir,
+            &ModelOptions {
+                compute_platform: ComputePlatform::Cpu,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        owned_dir.is_dir(),
+        "caller-owned .mlmodelc must never be deleted on Drop"
+    );
 
     // Reusable page-aligned OutputBuffers + BufferPool
     let bpool = BufferPool::new(2);

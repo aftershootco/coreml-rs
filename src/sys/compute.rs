@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -14,7 +14,7 @@ use objc2_core_ml::{
 use objc2_foundation::{NSArray, NSError};
 
 use crate::error::NativeCoreMLError;
-use crate::sys::availability::{macos_14, macos_14_4, with_pool};
+use crate::sys::availability::{macos_14, macos_14_4, wait_for_slot, with_pool, AsyncSlot};
 use crate::sys::error::{description_of, error_from_nserror};
 use crate::sys::url::path_to_file_url;
 
@@ -179,7 +179,7 @@ pub(crate) fn load_model_structure(
             }
         });
         unsafe { MLModelStructure::loadContentsOfURL_completionHandler(&url, &handler) };
-        wait_for_result(&state, timeout, "MLModelStructure load").map(|s| s.0)
+        wait_for_slot(&state, timeout, "MLModelStructure load").map(|s| s.0)
     })
 }
 
@@ -220,7 +220,7 @@ pub(crate) fn load_compute_plan(
         unsafe {
             MLComputePlan::loadContentsOfURL_configuration_completionHandler(&url, config, &handler)
         };
-        wait_for_result(&state, timeout, "MLComputePlan load").map(|p| p.0)
+        wait_for_slot(&state, timeout, "MLComputePlan load").map(|p| p.0)
     })
 }
 
@@ -262,54 +262,5 @@ fn summarize_plan(plan: &MLComputePlan) -> ComputePlanSummary {
     ComputePlanSummary {
         structure,
         preferred_devices,
-    }
-}
-
-type AsyncSlot<T> = Arc<(Mutex<Option<Result<T, Box<NativeCoreMLError>>>>, Condvar)>;
-
-fn wait_for_result<T>(
-    state: &AsyncSlot<T>,
-    timeout: Option<Duration>,
-    label: &str,
-) -> Result<T, Box<NativeCoreMLError>> {
-    let (lock, cvar) = &**state;
-    let mut guard = lock
-        .lock()
-        .map_err(|_| Box::new(NativeCoreMLError::bridge(&format!("{label} lock poisoned"))))?;
-    match timeout {
-        Some(limit) => {
-            let deadline = Instant::now() + limit;
-            loop {
-                if let Some(res) = guard.take() {
-                    return res;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
-                        "{label} timed out after {limit:?}"
-                    ))));
-                }
-                let (next_guard, wait_res) = cvar.wait_timeout(guard, remaining).map_err(|_| {
-                    Box::new(NativeCoreMLError::bridge(&format!("{label} lock poisoned")))
-                })?;
-                guard = next_guard;
-                if let Some(res) = guard.take() {
-                    return res;
-                }
-                if wait_res.timed_out() {
-                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
-                        "{label} timed out after {limit:?}"
-                    ))));
-                }
-            }
-        }
-        None => loop {
-            if let Some(res) = guard.take() {
-                return res;
-            }
-            guard = cvar.wait(guard).map_err(|_| {
-                Box::new(NativeCoreMLError::bridge(&format!("{label} lock poisoned")))
-            })?;
-        },
     }
 }

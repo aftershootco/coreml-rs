@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
@@ -15,6 +15,7 @@ use crate::model::CoreMLModel;
 pub struct PageAlignedBuffer {
     ptr: NonNull<u8>,
     len: usize,
+    alloc_len: usize,
     dtype: MLDataType,
 }
 
@@ -25,6 +26,22 @@ unsafe impl Sync for PageAlignedBuffer {}
 
 impl PageAlignedBuffer {
     pub fn new(dtype: MLDataType, element_count: usize) -> Result<Self, CoreMLError> {
+        let buf = unsafe { Self::new_uninit(dtype, element_count)? };
+        unsafe { std::ptr::write_bytes(buf.ptr.as_ptr(), 0, buf.alloc_len) };
+        Ok(buf)
+    }
+
+    /// Allocates a page-aligned buffer without zero-initializing its contents.
+    ///
+    /// # Safety
+    ///
+    /// Caller must ensure every byte in `0..self.byte_len()` is written (e.g.
+    /// by Core ML `outputBackings` or `as_bytes_mut()`) before reading via
+    /// [`Self::as_bytes`] or any safe slice view.
+    pub unsafe fn new_uninit(
+        dtype: MLDataType,
+        element_count: usize,
+    ) -> Result<Self, CoreMLError> {
         let byte_len = element_count
             .checked_mul(dtype.byte_size())
             .ok_or_else(|| CoreMLError::InvalidOutput("output buffer size overflows usize".into()))?;
@@ -37,16 +54,16 @@ impl PageAlignedBuffer {
                 CoreMLError::InvalidOutput("page-rounded output buffer size overflows usize".into())
             })?;
         let mut raw: *mut libc::c_void = std::ptr::null_mut();
-        let rc = unsafe { libc::posix_memalign(&mut raw, page_size, rounded) };
+        let rc = libc::posix_memalign(&mut raw, page_size, rounded);
         if rc != 0 {
             return Err(CoreMLError::Io(std::io::Error::from_raw_os_error(rc)));
         }
         let ptr = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| CoreMLError::InvalidOutput("posix_memalign returned null".into()))?;
-        unsafe { std::ptr::write_bytes(ptr.as_ptr(), 0, rounded) };
         Ok(Self {
             ptr,
             len: byte_len,
+            alloc_len: rounded,
             dtype,
         })
     }
@@ -87,12 +104,15 @@ impl Drop for PageAlignedBuffer {
 }
 
 fn host_page_size() -> usize {
-    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if raw <= 0 {
-        16 * 1024
-    } else {
-        raw as usize
-    }
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if raw <= 0 {
+            16 * 1024
+        } else {
+            raw as usize
+        }
+    })
 }
 
 /// Bounded pool of reusable page-aligned buffers keyed by `(MLDataType, byte_len)`.
@@ -103,17 +123,42 @@ pub struct BufferPool {
 
 struct BufferPoolInner {
     max_per_key: usize,
-    buckets: HashMap<(MLDataType, usize), Vec<PageAlignedBuffer>>,
+    max_total_bytes: Option<usize>,
+    total_bytes: usize,
+    order: VecDeque<(MLDataType, usize)>,
+    buckets: HashMap<(MLDataType, usize), VecDeque<PageAlignedBuffer>>,
 }
 
 impl BufferPool {
     pub fn new(max_buffers_per_key: usize) -> Self {
+        Self::create(max_buffers_per_key, None)
+    }
+
+    /// Creates a pool bounded both per key and by total cached bytes. When
+    /// returning a buffer would exceed `max_total_bytes`, oldest idle buffers
+    /// are evicted first; a single buffer larger than `max_total_bytes` is
+    /// dropped instead of cached.
+    pub fn with_max_bytes(max_buffers_per_key: usize, max_total_bytes: usize) -> Self {
+        Self::create(max_buffers_per_key, Some(max_total_bytes))
+    }
+
+    fn create(max_buffers_per_key: usize, max_total_bytes: Option<usize>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(BufferPoolInner {
                 max_per_key: max_buffers_per_key,
+                max_total_bytes,
+                total_bytes: 0,
+                order: VecDeque::new(),
                 buckets: HashMap::new(),
             })),
         }
+    }
+
+    pub fn total_cached_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|guard| guard.total_bytes)
+            .unwrap_or(0)
     }
 
     pub fn checkout(
@@ -124,9 +169,14 @@ impl BufferPool {
         let byte_len = element_count
             .checked_mul(dtype.byte_size())
             .ok_or_else(|| CoreMLError::InvalidOutput("output buffer size overflows usize".into()))?;
+        let key = (dtype, byte_len);
         if let Ok(mut guard) = self.inner.lock() {
-            if let Some(bucket) = guard.buckets.get_mut(&(dtype, byte_len)) {
-                if let Some(buffer) = bucket.pop() {
+            if let Some(bucket) = guard.buckets.get_mut(&key) {
+                if let Some(buffer) = bucket.pop_back() {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(buffer.byte_len());
+                    if let Some(pos) = guard.order.iter().rposition(|k| *k == key) {
+                        guard.order.remove(pos);
+                    }
                     return Ok(buffer);
                 }
             }
@@ -137,12 +187,38 @@ impl BufferPool {
     pub fn return_buffer(&self, buffer: PageAlignedBuffer) {
         if let Ok(mut guard) = self.inner.lock() {
             let max = guard.max_per_key;
-            let bucket = guard
-                .buckets
-                .entry((buffer.dtype(), buffer.byte_len()))
-                .or_default();
+            if max == 0 {
+                return;
+            }
+            let buf_bytes = buffer.byte_len();
+            if let Some(cap) = guard.max_total_bytes {
+                if buf_bytes > cap {
+                    return;
+                }
+                while guard.total_bytes.saturating_add(buf_bytes) > cap {
+                    let Some(oldest_key) = guard.order.pop_front() else {
+                        break;
+                    };
+                    let evicted_bytes = if let Some(bucket) = guard.buckets.get_mut(&oldest_key) {
+                        let evicted_bytes = bucket.pop_front().map(|evicted| evicted.byte_len());
+                        if bucket.is_empty() {
+                            guard.buckets.remove(&oldest_key);
+                        }
+                        evicted_bytes
+                    } else {
+                        None
+                    };
+                    if let Some(bytes) = evicted_bytes {
+                        guard.total_bytes = guard.total_bytes.saturating_sub(bytes);
+                    }
+                }
+            }
+            let key = (buffer.dtype(), buf_bytes);
+            let bucket = guard.buckets.entry(key).or_default();
             if bucket.len() < max {
-                bucket.push(buffer);
+                bucket.push_back(buffer);
+                guard.order.push_back(key);
+                guard.total_bytes = guard.total_bytes.saturating_add(buf_bytes);
             }
         }
     }
@@ -426,5 +502,39 @@ mod tests {
         pool.return_buffer(buf);
         let reused = pool.checkout(MLDataType::F32, 16).unwrap();
         assert_eq!(reused.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn buffer_pool_enforces_max_total_bytes_and_drops_oversized() {
+        let pool = BufferPool::with_max_bytes(4, 128);
+        let a = pool.checkout(MLDataType::F32, 16).unwrap(); // 64B
+        let b = pool.checkout(MLDataType::F32, 16).unwrap(); // 64B
+        let c = pool.checkout(MLDataType::F32, 16).unwrap(); // 64B
+        let b_ptr = b.as_ptr();
+        let c_ptr = c.as_ptr();
+
+        pool.return_buffer(a);
+        pool.return_buffer(b);
+        assert_eq!(pool.total_cached_bytes(), 128);
+
+        // Returning `c` evicts the oldest buffer `a`, keeping total at 128B.
+        pool.return_buffer(c);
+        assert_eq!(pool.total_cached_bytes(), 128);
+        let got1 = pool.checkout(MLDataType::F32, 16).unwrap();
+        let got2 = pool.checkout(MLDataType::F32, 16).unwrap();
+        assert_eq!(pool.total_cached_bytes(), 0);
+        assert!(got1.as_ptr() == c_ptr || got1.as_ptr() == b_ptr);
+        assert!(got2.as_ptr() == c_ptr || got2.as_ptr() == b_ptr);
+
+        // Single buffer larger than max_total_bytes is never cached.
+        let huge = pool.checkout(MLDataType::F32, 64).unwrap(); // 256B > 128B
+        pool.return_buffer(huge);
+        assert_eq!(pool.total_cached_bytes(), 0);
+
+        // `new_uninit` allocates valid page-aligned memory.
+        let mut uninit = unsafe { PageAlignedBuffer::new_uninit(MLDataType::I8, 32) }.unwrap();
+        assert_eq!((uninit.as_ptr() as usize) % host_page_size(), 0);
+        uninit.as_bytes_mut().fill(42);
+        assert_eq!(uninit.as_bytes()[0], 42);
     }
 }

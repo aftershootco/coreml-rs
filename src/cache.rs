@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::options::{CacheConfig, ModelOptions};
+use crate::options::{CacheConfig, CacheKeyMode, ModelOptions};
 use crate::sys::availability::os_build_version;
 use crate::sys::compile::{persist_compiled, remove_path, unique_sibling};
 
@@ -85,6 +85,25 @@ impl CompiledCache {
         let mut hasher = Sha256::new();
         hash_path_recursive(path, path, &mut hasher)?;
         Ok(hex_encode(&hasher.finalize()))
+    }
+
+    /// Computes a fast fingerprint over a file or directory tree (`.mlpackage`)
+    /// using relative paths, sizes, modification timestamps, and full SHA-256
+    /// only for metadata/spec files (`Manifest.json`, `model.mlmodel`, or files
+    /// `<= 1 MiB`), avoiding re-reading large weight blobs on cache hits.
+    pub fn hash_path_fast(path: &Path) -> io::Result<String> {
+        let mut hasher = Sha256::new();
+        hash_field(&mut hasher, b"metadata-fast-v1");
+        hash_path_fast_recursive(path, path, &mut hasher)?;
+        Ok(hex_encode(&hasher.finalize()))
+    }
+
+    /// Computes a model fingerprint according to `mode`.
+    pub fn hash_path_with_mode(path: &Path, mode: CacheKeyMode) -> io::Result<String> {
+        match mode {
+            CacheKeyMode::FullSha256 => Self::hash_path(path),
+            CacheKeyMode::MetadataFast => Self::hash_path_fast(path),
+        }
     }
 
     /// Returns a cached `.mlmodelc` path for `model_hash` and `opts`, compiling
@@ -229,11 +248,16 @@ impl FileLock {
             .write(true)
             .truncate(false)
             .open(path)?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
-        Ok(Self { file })
     }
 }
 
@@ -322,6 +346,44 @@ fn hash_path_recursive(root: &Path, path: &Path, hasher: &mut Sha256) -> io::Res
     Ok(())
 }
 
+fn hash_path_fast_recursive(root: &Path, path: &Path, hasher: &mut Sha256) -> io::Result<()> {
+    const FAST_FULL_HASH_LIMIT: u64 = 1024 * 1024;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        let mut entries: Vec<_> = std::fs::read_dir(path)?.collect::<io::Result<_>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            hash_path_fast_recursive(root, &entry.path(), hasher)?;
+        }
+    } else if meta.is_file() {
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        hash_field(hasher, rel.to_string_lossy().as_bytes());
+        let len = meta.len();
+        hasher.update(len.to_le_bytes());
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+                hasher.update(dur.as_secs().to_le_bytes());
+                hasher.update(dur.subsec_nanos().to_le_bytes());
+            }
+        }
+        let file_name = path.file_name().and_then(|n| n.to_str());
+        let hash_contents = len <= FAST_FULL_HASH_LIMIT
+            || matches!(file_name, Some("Manifest.json" | "model.mlmodel"));
+        if hash_contents {
+            let mut file = File::open(path)?;
+            let mut buf = [0_u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sync_dir(dir: &Path) {
     if let Ok(file) = File::open(dir) {
         let _ = file.sync_all();
@@ -365,6 +427,7 @@ mod tests {
         let cache = CompiledCache::new(&CacheConfig {
             dir: tmp.path().to_path_buf(),
             max_entries: Some(1),
+            ..Default::default()
         });
         let opts = ModelOptions::default();
         let mut compiles = 0usize;
@@ -413,5 +476,37 @@ mod tests {
             .unwrap();
         assert_eq!(compiles, 3);
         assert!(!path1.exists());
+    }
+
+    #[test]
+    fn metadata_fast_fingerprint_tracks_spec_size_and_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("model.mlpackage");
+        let weights = pkg.join("Data/com.apple.CoreML/weights");
+        std::fs::create_dir_all(&weights).unwrap();
+        let manifest = pkg.join("Manifest.json");
+        let blob = weights.join("weight.bin");
+
+        std::fs::write(&manifest, b"{\"v\":1}").unwrap();
+        // >1 MiB blob takes the metadata-only branch.
+        let large = vec![7_u8; 1024 * 1024 + 16];
+        std::fs::write(&blob, &large).unwrap();
+
+        let h1 = CompiledCache::hash_path_fast(&pkg).unwrap();
+        let h1_repeat = CompiledCache::hash_path_with_mode(&pkg, CacheKeyMode::MetadataFast).unwrap();
+        assert_eq!(h1, h1_repeat);
+        assert_ne!(h1, CompiledCache::hash_path(&pkg).unwrap());
+
+        // Changing small Manifest.json invalidates fast key.
+        std::fs::write(&manifest, b"{\"v\":2}").unwrap();
+        let h2 = CompiledCache::hash_path_fast(&pkg).unwrap();
+        assert_ne!(h1, h2);
+
+        // Changing large blob length invalidates fast key without reading full blob.
+        let mut larger = large;
+        larger.push(1);
+        std::fs::write(&blob, &larger).unwrap();
+        let h3 = CompiledCache::hash_path_fast(&pkg).unwrap();
+        assert_ne!(h2, h3);
     }
 }

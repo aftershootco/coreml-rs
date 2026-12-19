@@ -67,11 +67,27 @@ pub enum SpecializationStrategy {
     FastPrediction,
 }
 
+/// Controls how [`crate::cache::CompiledCache`] fingerprints source models on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CacheKeyMode {
+    /// SHA-256 over the full contents of every file in the model or package.
+    /// Strongest correctness guarantee, but re-reads multi-MB weight blobs on
+    /// every cache lookup.
+    #[default]
+    FullSha256,
+    /// Fast fingerprint combining relative paths, file sizes, modification
+    /// timestamps (`mtime`), and full SHA-256 of metadata/spec files (`<= 1 MiB`
+    /// or `Manifest.json` / `model.mlmodel`). Avoids re-reading large weight
+    /// blobs on warm cache hits.
+    MetadataFast,
+}
+
 /// Persistent compiled-model cache configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CacheConfig {
     pub dir: PathBuf,
     pub max_entries: Option<usize>,
+    pub key_mode: CacheKeyMode,
 }
 
 /// Options controlling how a Core ML model is compiled and loaded.

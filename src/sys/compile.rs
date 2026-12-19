@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -8,7 +8,7 @@ use objc2_core_ml::MLModel;
 use objc2_foundation::{NSError, NSURL};
 
 use crate::error::NativeCoreMLError;
-use crate::sys::availability::{macos_13, with_pool};
+use crate::sys::availability::{macos_13, wait_for_slot, with_pool, AsyncSlot};
 use crate::sys::error::error_from_nserror;
 use crate::sys::url::{path_to_file_url, url_to_pathbuf};
 
@@ -37,10 +37,7 @@ pub(crate) fn compile_model_at_url(
     struct SendUrl(Retained<NSURL>);
     unsafe impl Send for SendUrl {}
 
-    let state = Arc::new((
-        Mutex::new(None::<Result<SendUrl, Box<NativeCoreMLError>>>),
-        Condvar::new(),
-    ));
+    let state: AsyncSlot<SendUrl> = Arc::new((Mutex::new(None), Condvar::new()));
     let cb_state = Arc::clone(&state);
     let handler = RcBlock::new(move |compiled: *mut NSURL, error: *mut NSError| {
         let result = if let Some(error) = unsafe { error.as_ref() } {
@@ -61,47 +58,7 @@ pub(crate) fn compile_model_at_url(
 
     unsafe { MLModel::compileModelAtURL_completionHandler(model_url, &handler) };
 
-    let (lock, cvar) = &*state;
-    let mut guard = lock
-        .lock()
-        .map_err(|_| Box::new(NativeCoreMLError::bridge("compile state lock poisoned")))?;
-    let result = match timeout {
-        Some(limit) => {
-            let deadline = Instant::now() + limit;
-            loop {
-                if let Some(res) = guard.take() {
-                    break res;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
-                        "Core ML model compilation timed out after {limit:?}"
-                    ))));
-                }
-                let (next_guard, wait_res) = cvar.wait_timeout(guard, remaining).map_err(|_| {
-                    Box::new(NativeCoreMLError::bridge("compile state lock poisoned"))
-                })?;
-                guard = next_guard;
-                if let Some(res) = guard.take() {
-                    break res;
-                }
-                if wait_res.timed_out() {
-                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
-                        "Core ML model compilation timed out after {limit:?}"
-                    ))));
-                }
-            }
-        }
-        None => loop {
-            if let Some(res) = guard.take() {
-                break res;
-            }
-            guard = cvar
-                .wait(guard)
-                .map_err(|_| Box::new(NativeCoreMLError::bridge("compile state lock poisoned")))?;
-        },
-    };
-    let SendUrl(url) = result?;
+    let SendUrl(url) = wait_for_slot(&state, timeout, "Core ML model compilation")?;
     Ok(url)
 }
 

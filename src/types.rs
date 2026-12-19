@@ -601,6 +601,9 @@ pub struct ModelDescription {
     pub inputs: BTreeMap<String, FeatureSpec>,
     pub outputs: BTreeMap<String, FeatureSpec>,
     pub states: BTreeMap<String, StateSpec>,
+    /// Left empty by `CoreMLModel::load_*` to avoid opening a second
+    /// `MLModelAsset` during load; call `CoreMLModel::function_names` to query
+    /// and cache lazily (macOS 15+).
     pub function_names: Vec<String>,
     pub predicted_feature_name: Option<String>,
     pub predicted_probabilities_name: Option<String>,

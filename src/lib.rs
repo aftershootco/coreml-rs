@@ -31,8 +31,8 @@ pub use mlarray::{MLArray, MLArrayTypeError, MLDataType};
 pub use mlmodel::{CoreMLModelOptions, CoreMLModelWithState};
 pub use model::{BackedPredictOutput, CoreMLModel, ModelState};
 pub use options::{
-    BatchErrorPolicy, CacheConfig, ComputePlatform, FallbackPolicy, ModelOptions, PredictOptions,
-    ReshapeFrequency, SpecializationStrategy,
+    BatchErrorPolicy, CacheConfig, CacheKeyMode, ComputePlatform, FallbackPolicy, ModelOptions,
+    PredictOptions, ReshapeFrequency, SpecializationStrategy,
 };
 pub use pool::{BufferPool, ModelLease, ModelPool, OutputBuffers, PageAlignedBuffer};
 pub use sys::compute::{

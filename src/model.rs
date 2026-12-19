@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use objc2::rc::Retained;
@@ -94,16 +94,25 @@ struct ActiveModel {
 ///
 /// When [`FallbackPolicy::Ordered`] is configured with
 /// `retry_on_predict: true`, non-timeout [`Self::predict`],
-/// [`Self::predict_with_buffers`], and [`Self::predict_batch`] lazily reload
-/// the model on the next compute platform after a `com.apple.CoreML`
-/// [`MLModelErrorCode::Generic`] failure. When [`FallbackPolicy::None`] is
-/// used, no reload source or options copy is retained.
+/// [`Self::predict_with_buffers`], [`Self::predict_into_buffers`], and
+/// [`Self::predict_batch`] lazily reload the model on the next compute platform
+/// after a `com.apple.CoreML` [`MLModelErrorCode::Generic`] failure. When
+/// [`FallbackPolicy::None`] is used, no reload source or options copy is
+/// retained.
+///
+/// Temporary `.mlmodelc` directories created by uncached [`Self::load_path`]
+/// calls are removed on [`Drop`]; caller-owned (`.mlmodelc`) and cached
+/// directories are never deleted.
 pub struct CoreMLModel {
     active: RwLock<ActiveModel>,
+    reload_lock: Mutex<()>,
     /// Retained source `NSData` for in-memory specifications/packages so lazy
     /// asset loading stays valid for the lifetime of the model.
     _asset_data: Vec<Retained<NSData>>,
     compiled_path: Option<PathBuf>,
+    owns_compiled_dir: bool,
+    load_timeout: Option<Duration>,
+    function_names_cache: OnceLock<Vec<String>>,
     description: ModelDescription,
     fallback_order: Vec<ComputePlatform>,
     retry_on_predict: bool,
@@ -112,13 +121,24 @@ pub struct CoreMLModel {
 }
 
 // SAFETY: Apple documents `MLModel` as safe for concurrent `predictionFromFeatures:`
-// calls. `active` synchronizes lazy fallback swaps, `fallback_source` is only
-// read under the `active` write lock (with `_asset_data` kept alive for the full
-// lifetime of `CoreMLModel`), `model_opts` (including any `MTLDevice` under
-// `feature = "metal"`) is immutable and only accessed during reload, and all
-// metadata fields are immutable after init.
+// calls. `active` synchronizes short swaps, `reload_lock` serializes lazy
+// fallback reloads without blocking healthy readers during `load_model_for_source`,
+// `fallback_source` is only read under `reload_lock` (with `_asset_data` kept
+// alive for the full lifetime of `CoreMLModel`), `model_opts` (including any
+// `MTLDevice` under `feature = "metal"`) is immutable and only accessed during
+// reload, and all metadata fields are immutable after init.
 unsafe impl Send for CoreMLModel {}
 unsafe impl Sync for CoreMLModel {}
+
+impl Drop for CoreMLModel {
+    fn drop(&mut self) {
+        if self.owns_compiled_dir {
+            if let Some(path) = self.compiled_path.as_deref() {
+                let _ = crate::sys::compile::remove_path(path);
+            }
+        }
+    }
+}
 
 impl fmt::Debug for CoreMLModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -149,13 +169,14 @@ impl CoreMLModel {
                 load_model_from_url(&url, &config, opts.load_timeout, source_info.clone())
             })
         })?;
-        let description = describe_model(&model, Some(path));
-        let fallback_source =
-            should_retain_fallback_source(opts).then(|| FallbackSource::CompiledPath(path.to_path_buf()));
+        let description = describe_model(&model);
+        let fallback_source = should_retain_fallback_source(opts)
+            .then(|| FallbackSource::CompiledPath(path.to_path_buf()));
         Ok(Self::finish(
             model,
             Vec::new(),
             Some(path.to_path_buf()),
+            false,
             description,
             active_platform,
             opts,
@@ -174,13 +195,14 @@ impl CoreMLModel {
                 load_model_from_url(&ns_url, &config, opts.load_timeout, source_info.clone())
             })
         })?;
-        let description = describe_model(&model, path_buf.is_dir().then_some(path_buf.as_path()));
-        let fallback_source =
-            should_retain_fallback_source(opts).then(|| FallbackSource::CompiledUrl(url_str.to_string()));
+        let description = describe_model(&model);
+        let fallback_source = should_retain_fallback_source(opts)
+            .then(|| FallbackSource::CompiledUrl(url_str.to_string()));
         Ok(Self::finish(
             model,
             Vec::new(),
             path_buf.is_dir().then_some(path_buf),
+            false,
             description,
             active_platform,
             opts,
@@ -190,27 +212,40 @@ impl CoreMLModel {
 
     /// Compiles and loads a `.mlmodel` or `.mlpackage` from disk, consulting
     /// `opts.cache` when configured.
+    ///
+    /// When `opts.cache` is `None`, the temporary compiled `.mlmodelc` is
+    /// deleted when the returned `CoreMLModel` is dropped.
     pub fn load_path(path: impl AsRef<Path>, opts: &ModelOptions) -> Result<Self, CoreMLError> {
         let path = path.as_ref();
         if path.extension().and_then(|e| e.to_str()) == Some("mlmodelc") {
             return Self::load_compiled(path, opts);
         }
-        let compiled_path = resolve_or_compile_path(path, opts)?;
+        let (compiled_path, owns_compiled_dir) = resolve_or_compile_path(path, opts)?;
         let source_info = LoadSource::ModelPath(path.to_path_buf());
-        let (model, active_platform) = load_with_fallback(opts, |platform| {
+        let load_res = load_with_fallback(opts, |platform| {
             with_pool(|| {
                 let url = path_to_file_url(&compiled_path, true)?;
                 let config = build_model_configuration(opts, platform)?;
                 load_model_from_url(&url, &config, opts.load_timeout, source_info.clone())
             })
-        })?;
-        let description = describe_model(&model, Some(&compiled_path));
+        });
+        let (model, active_platform) = match load_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if owns_compiled_dir {
+                    let _ = crate::sys::compile::remove_path(&compiled_path);
+                }
+                return Err(err);
+            }
+        };
+        let description = describe_model(&model);
         let fallback_source = should_retain_fallback_source(opts)
             .then(|| FallbackSource::CompiledPath(compiled_path.clone()));
         Ok(Self::finish(
             model,
             Vec::new(),
             Some(compiled_path),
+            owns_compiled_dir,
             description,
             active_platform,
             opts,
@@ -235,7 +270,7 @@ impl CoreMLModel {
                 load_model_from_asset(&asset, &config, opts.load_timeout, source_info.clone())
             })
         })?;
-        let description = describe_model(&model, None);
+        let description = describe_model(&model);
         let fallback_source = should_retain_fallback_source(opts).then(|| FallbackSource::Asset {
             asset: SendSyncAsset(asset),
             source_info,
@@ -244,6 +279,7 @@ impl CoreMLModel {
             model,
             keep_alive,
             None,
+            false,
             description,
             active_platform,
             opts,
@@ -268,7 +304,7 @@ impl CoreMLModel {
                 load_model_from_asset(&asset, &config, opts.load_timeout, source_info.clone())
             })
         })?;
-        let description = describe_model(&model, None);
+        let description = describe_model(&model);
         let fallback_source = should_retain_fallback_source(opts).then(|| FallbackSource::Asset {
             asset: SendSyncAsset(asset),
             source_info,
@@ -277,6 +313,7 @@ impl CoreMLModel {
             model,
             keep_alive,
             None,
+            false,
             description,
             active_platform,
             opts,
@@ -314,6 +351,31 @@ impl CoreMLModel {
 
     pub fn compiled_path(&self) -> Option<&Path> {
         self.compiled_path.as_deref()
+    }
+
+    /// Returns function names exposed by this model's compiled `.mlmodelc`
+    /// bundle (macOS 15+), querying `MLModelAsset` lazily on first call and
+    /// caching the result in a `OnceLock` so model load never opens a second
+    /// `MLModelAsset`. Honors `opts.load_timeout` (defaulting to 5s if unset).
+    pub fn function_names(&self) -> &[String] {
+        self.function_names_cache.get_or_init(|| {
+            if !crate::sys::availability::macos_15() {
+                return Vec::new();
+            }
+            let Some(path) = self.compiled_path.as_deref() else {
+                return Vec::new();
+            };
+            let timeout = self.load_timeout.unwrap_or_else(|| Duration::from_secs(5));
+            inspect_asset_functions(path, Some(timeout)).unwrap_or_default()
+        })
+    }
+
+    /// Transfers ownership of a compiled `.mlmodelc` path out of `Drop`
+    /// cleanup (used by legacy stateful wrappers when `unload()` saves a
+    /// `CompiledPath` loader for reload).
+    pub(crate) fn detach_compiled_path(&mut self) -> Option<PathBuf> {
+        self.owns_compiled_dir = false;
+        self.compiled_path.clone()
     }
 
     /// Runs synchronous inference (or async bounded by `opts.timeout` when set).
@@ -609,31 +671,40 @@ impl CoreMLModel {
             .iter()
             .position(|&p| p == failed_platform)?;
 
-        let mut guard = self.active.write().unwrap_or_else(|e| e.into_inner());
-        // If another thread already advanced past `failed_platform`, reuse its
-        // reloaded model instead of issuing a redundant reload.
-        if let Some(current_pos) = self.fallback_order.iter().position(|&p| p == guard.platform) {
-            if current_pos > failed_pos {
-                return Some((
-                    guard.platform,
-                    guard.model.clone(),
-                    guard.id,
-                    Arc::clone(&guard.output_meta),
-                ));
+        // Serialize reloads via `reload_lock` instead of holding `active.write()`
+        // so healthy threads keep predicting concurrently during a rare reload.
+        let _reload_guard = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current_platform = {
+            let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(current_pos) = self
+                .fallback_order
+                .iter()
+                .position(|&p| p == guard.platform)
+            {
+                if current_pos > failed_pos {
+                    return Some((
+                        guard.platform,
+                        guard.model.clone(),
+                        guard.id,
+                        Arc::clone(&guard.output_meta),
+                    ));
+                }
             }
-        }
-        let candidates = remaining_fallback_platforms(&self.fallback_order, guard.platform);
+            guard.platform
+        };
+        let candidates = remaining_fallback_platforms(&self.fallback_order, current_platform);
         for candidate in candidates {
             match load_model_for_source(source, opts, candidate) {
                 Ok(new_model) => {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
-                        from = ?guard.platform,
+                        from = ?current_platform,
                         to = ?candidate,
                         "Core ML prediction failed with generic error; downgraded compute platform"
                     );
                     let id = next_model_id();
                     let output_meta = Arc::new(build_output_meta(&new_model, &self.description));
+                    let mut guard = self.active.write().unwrap_or_else(|e| e.into_inner());
                     guard.id = id;
                     guard.platform = candidate;
                     guard.model = new_model.clone();
@@ -653,10 +724,12 @@ impl CoreMLModel {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         model: Retained<MLModel>,
         asset_data: Vec<Retained<NSData>>,
         compiled_path: Option<PathBuf>,
+        owns_compiled_dir: bool,
         description: ModelDescription,
         active_platform: ComputePlatform,
         opts: &ModelOptions,
@@ -680,8 +753,12 @@ impl CoreMLModel {
                 model,
                 output_meta,
             }),
+            reload_lock: Mutex::new(()),
             _asset_data: asset_data,
             compiled_path,
+            owns_compiled_dir,
+            load_timeout: opts.load_timeout,
+            function_names_cache: OnceLock::new(),
             description,
             fallback_order,
             retry_on_predict,
@@ -789,22 +866,28 @@ fn load_with_fallback(
     Err(last_err.expect("platforms is non-empty"))
 }
 
-fn resolve_or_compile_path(path: &Path, opts: &ModelOptions) -> Result<PathBuf, CoreMLError> {
+fn resolve_or_compile_path(
+    path: &Path,
+    opts: &ModelOptions,
+) -> Result<(PathBuf, bool), CoreMLError> {
     #[cfg(feature = "cache")]
     if let Some(cache_cfg) = &opts.cache {
         let cache = crate::cache::CompiledCache::new(cache_cfg);
-        let model_hash = crate::cache::CompiledCache::hash_path(path)?;
+        let model_hash = crate::cache::CompiledCache::hash_path_with_mode(path, cache_cfg.key_mode)?;
         return cache
             .get_or_compile(&model_hash, opts, |dest| {
                 compile_and_persist(path, dest, opts.load_timeout)?;
                 Ok::<PathBuf, CoreMLError>(dest.to_path_buf())
             })
+            .map(|cached| (cached, false))
             .map_err(|err| match err {
                 crate::cache::CacheError::Io(io_err) => CoreMLError::Io(io_err),
                 crate::cache::CacheError::Compile(compile_err) => compile_err,
             });
     }
-    compile_model(path, opts.load_timeout).map_err(CoreMLError::Native)
+    compile_model(path, opts.load_timeout)
+        .map(|temp| (temp, true))
+        .map_err(CoreMLError::Native)
 }
 
 #[cfg(test)]

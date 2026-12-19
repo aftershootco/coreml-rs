@@ -1,7 +1,7 @@
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -21,7 +21,10 @@ use crate::options::{
     ComputePlatform, ModelOptions, PredictOptions, ReshapeFrequency, SpecializationStrategy,
 };
 use crate::pool::{BackedEntry, CachedArray, OutputBuffers, PageAlignedBuffer};
-use crate::sys::availability::{macos_14, macos_14_4, macos_15, with_pool};
+use crate::sys::availability::{
+    macos_14, macos_14_4, macos_15, wait_for_slot, wait_slot_generic, with_pool, AsyncSlot,
+    WaitOutcome,
+};
 use crate::sys::batch::RustBatchProvider;
 use crate::sys::error::error_from_nserror;
 use crate::sys::feature::{
@@ -213,7 +216,7 @@ pub(crate) fn load_model_from_url(
     struct SendModel(Retained<MLModel>);
     unsafe impl Send for SendModel {}
 
-    let state: ModelWaitSlot<SendModel> = Arc::new((Mutex::new(None), Condvar::new()));
+    let state: AsyncSlot<SendModel> = Arc::new((Mutex::new(None), Condvar::new()));
     let cb_state = Arc::clone(&state);
     let handler = RcBlock::new(move |model: *mut MLModel, error: *mut NSError| {
         let result = if let Some(error) = unsafe { error.as_ref() } {
@@ -232,12 +235,13 @@ pub(crate) fn load_model_from_url(
         }
     });
     unsafe { MLModel::loadContentsOfURL_configuration_completionHandler(url, config, &handler) };
-    let SendModel(model) = wait_for_model(&state, timeout).map_err(|error| {
-        CoreMLError::Load(Box::new(LoadFailure {
-            error: *error,
-            source_info,
-        }))
-    })?;
+    let SendModel(model) =
+        wait_for_slot(&state, timeout, "Core ML model load").map_err(|error| {
+            CoreMLError::Load(Box::new(LoadFailure {
+                error: *error,
+                source_info,
+            }))
+        })?;
     Ok(model)
 }
 
@@ -250,7 +254,7 @@ pub(crate) fn load_model_from_asset(
     struct SendModel(Retained<MLModel>);
     unsafe impl Send for SendModel {}
 
-    let state: ModelWaitSlot<SendModel> = Arc::new((Mutex::new(None), Condvar::new()));
+    let state: AsyncSlot<SendModel> = Arc::new((Mutex::new(None), Condvar::new()));
     let cb_state = Arc::clone(&state);
     let handler = RcBlock::new(move |model: *mut MLModel, error: *mut NSError| {
         let result = if let Some(error) = unsafe { error.as_ref() } {
@@ -269,61 +273,14 @@ pub(crate) fn load_model_from_asset(
         }
     });
     unsafe { MLModel::loadModelAsset_configuration_completionHandler(asset, config, &handler) };
-    let SendModel(model) = wait_for_model(&state, timeout).map_err(|error| {
-        CoreMLError::Load(Box::new(LoadFailure {
-            error: *error,
-            source_info,
-        }))
-    })?;
+    let SendModel(model) =
+        wait_for_slot(&state, timeout, "Core ML model load").map_err(|error| {
+            CoreMLError::Load(Box::new(LoadFailure {
+                error: *error,
+                source_info,
+            }))
+        })?;
     Ok(model)
-}
-
-type ModelWaitSlot<T> = Arc<(Mutex<Option<Result<T, Box<NativeCoreMLError>>>>, Condvar)>;
-
-fn wait_for_model<T>(
-    state: &ModelWaitSlot<T>,
-    timeout: Option<Duration>,
-) -> Result<T, Box<NativeCoreMLError>> {
-    let (lock, cvar) = &**state;
-    let mut guard = lock
-        .lock()
-        .map_err(|_| Box::new(NativeCoreMLError::bridge("model load lock poisoned")))?;
-    match timeout {
-        Some(limit) => {
-            let deadline = Instant::now() + limit;
-            loop {
-                if let Some(res) = guard.take() {
-                    return res;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
-                        "Core ML model load timed out after {limit:?}"
-                    ))));
-                }
-                let (next_guard, wait_res) = cvar.wait_timeout(guard, remaining).map_err(|_| {
-                    Box::new(NativeCoreMLError::bridge("model load lock poisoned"))
-                })?;
-                guard = next_guard;
-                if let Some(res) = guard.take() {
-                    return res;
-                }
-                if wait_res.timed_out() {
-                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
-                        "Core ML model load timed out after {limit:?}"
-                    ))));
-                }
-            }
-        }
-        None => loop {
-            if let Some(res) = guard.take() {
-                return res;
-            }
-            guard = cvar
-                .wait(guard)
-                .map_err(|_| Box::new(NativeCoreMLError::bridge("model load lock poisoned")))?;
-        },
-    }
 }
 
 type AssetParts = (Retained<MLModelAsset>, Vec<Retained<NSData>>);
@@ -363,10 +320,12 @@ pub(crate) fn asset_from_package(
             })?;
         return Ok((asset, vec![specification]));
     }
-    let keys: Vec<Retained<NSURL>> = blobs
-        .iter()
-        .map(|(path, _)| NSURL::fileURLWithPath(&NSString::from_str(normalize_blob_key(path))))
-        .collect();
+    let mut keys: Vec<Retained<NSURL>> = Vec::with_capacity(blobs.len());
+    for (path, _) in &blobs {
+        let key_url = path_to_file_url(Path::new(normalize_blob_key(path)), false)
+            .map_err(CoreMLError::Native)?;
+        keys.push(key_url);
+    }
     let values: Vec<Retained<NSData>> = blobs
         .into_iter()
         .map(|(_, data)| NSData::from_vec(data))
@@ -475,7 +434,7 @@ pub(crate) fn inspect_asset_functions(
         let url = path_to_file_url(compiled_path, true)?;
         let asset = unsafe { MLModelAsset::modelAssetWithURL_error(&url) }
             .map_err(|err| CoreMLError::Native(Box::new(error_from_nserror(&err))))?;
-        let state: ModelWaitSlot<Vec<String>> = Arc::new((Mutex::new(None), Condvar::new()));
+        let state: AsyncSlot<Vec<String>> = Arc::new((Mutex::new(None), Condvar::new()));
         let cb_state = Arc::clone(&state);
         let handler = RcBlock::new(
             move |names: *mut NSArray<NSString>, error: *mut NSError| {
@@ -496,26 +455,22 @@ pub(crate) fn inspect_asset_functions(
             },
         );
         unsafe { asset.functionNamesWithCompletionHandler(&handler) };
-        wait_for_model(&state, timeout).map_err(CoreMLError::Native)
+        wait_for_slot(&state, timeout, "MLModelAsset functionNames").map_err(CoreMLError::Native)
     })
 }
 
-pub(crate) fn describe_model(model: &MLModel, compiled_path: Option<&Path>) -> ModelDescription {
-    let function_names = compiled_path
-        .filter(|_| macos_15())
-        .and_then(|path| inspect_asset_functions(path, Some(Duration::from_secs(5))).ok())
-        .unwrap_or_default();
+/// Parses model metadata without opening a second `MLModelAsset`.
+/// Call [`crate::model::CoreMLModel::function_names`] to inspect multi-function
+/// names lazily.
+pub(crate) fn describe_model(model: &MLModel) -> ModelDescription {
     with_pool(|| {
         // `-[MLModel modelDescription]` can return nil on `MLIdentity` models
         // despite its nonnull annotation in CoreML headers.
         let desc: Option<Retained<objc2_core_ml::MLModelDescription>> =
             unsafe { objc2::msg_send![model, modelDescription] };
         match desc {
-            Some(desc) => parse_model_description(&desc, function_names),
-            None => ModelDescription {
-                function_names,
-                ..Default::default()
-            },
+            Some(desc) => parse_model_description(&desc, Vec::new()),
+            None => ModelDescription::default(),
         }
     })
 }
@@ -971,28 +926,11 @@ fn predict_provider_with_timeout(
             )
         };
 
-        let (lock, cvar) = &*slot;
-        let deadline = Instant::now() + timeout;
-        let mut guard = lock
-            .lock()
-            .map_err(|_| CoreMLError::InvalidInput("predict timeout lock poisoned".into()))?;
-        loop {
-            if let Some(res) = guard.take() {
-                return res.map(|s| s.0);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(CoreMLError::Timeout(timeout));
-            }
-            let (next_guard, wait_res) = cvar
-                .wait_timeout(guard, remaining)
-                .map_err(|_| CoreMLError::InvalidInput("predict timeout lock poisoned".into()))?;
-            guard = next_guard;
-            if let Some(res) = guard.take() {
-                return res.map(|s| s.0);
-            }
-            if wait_res.timed_out() {
-                return Err(CoreMLError::Timeout(timeout));
+        match wait_slot_generic(&slot, Some(timeout)) {
+            WaitOutcome::Ready(res) => res.map(|s| s.0),
+            WaitOutcome::TimedOut => Err(CoreMLError::Timeout(timeout)),
+            WaitOutcome::Poisoned => {
+                Err(CoreMLError::InvalidInput("predict timeout lock poisoned".into()))
             }
         }
     })

@@ -487,7 +487,15 @@ impl ShapeConstraint {
     }
 
     pub fn allows_static_backing(&self, shape: &[usize]) -> bool {
-        !shape.is_empty() && !shape.contains(&0) && matches!(self, Self::Fixed(_))
+        if shape.is_empty() || shape.contains(&0) {
+            return false;
+        }
+        match self {
+            Self::Fixed(_) => true,
+            // Core ML reports fixed-shape outputs as a single-element `Enumerated` constraint.
+            Self::Enumerated(allowed) => allowed.len() == 1 && allowed[0] == shape,
+            Self::Ranges(_) | Self::Unconstrained => false,
+        }
     }
 }
 
@@ -645,6 +653,11 @@ mod tests {
         assert!(!fixed.accepts(&[2, 4]));
         assert!(fixed.allows_static_backing(&[1, 4]));
         assert!(!fixed.allows_static_backing(&[]));
+
+        let single_enum = ShapeConstraint::Enumerated(vec![vec![1, 4]]);
+        assert!(single_enum.allows_static_backing(&[1, 4]));
+        assert!(!single_enum.allows_static_backing(&[2, 4]));
+        assert!(!single_enum.allows_static_backing(&[]));
 
         let enumerated = ShapeConstraint::Enumerated(vec![vec![1, 4], vec![4, 4]]);
         assert!(enumerated.accepts(&[1, 4]));

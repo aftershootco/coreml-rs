@@ -253,9 +253,9 @@ pub(crate) fn verify_backing(
 }
 
 /// Invokes `f` with a zero-copy `ArrayViewD<'_, T>` inside `getBytesWithHandler:`
-/// (`NS_NOESCAPE`) when the runtime buffer is aligned and dense row-major.
-/// Returns `Err` on dtype mismatch, non-contiguous layout, misalignment, or
-/// undersized buffer.
+/// (`NS_NOESCAPE`) using the array's runtime shape and strides (supporting both
+/// dense row-major and strided layouts). Returns `Err` on dtype mismatch,
+/// misalignment, rank mismatch, overflow, or undersized buffer.
 pub(crate) fn with_array_view<T: Copy + 'static, R>(
     array: &MLMultiArray,
     expected_dtype: MLDataType,

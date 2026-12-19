@@ -84,6 +84,8 @@ pub struct ModelOptions {
     /// Human-readable display name shown in Instruments and logs.
     pub model_display_name: Option<String>,
     pub allow_low_precision_accumulation_on_gpu: bool,
+    /// Selects a Metal device by exact name. Requires the `metal` Cargo feature;
+    /// ignored (with a `tracing` warning when `tracing` is enabled) otherwise.
     pub preferred_metal_device_name: Option<String>,
     pub reshape_frequency: Option<ReshapeFrequency>,
     pub specialization_strategy: Option<SpecializationStrategy>,

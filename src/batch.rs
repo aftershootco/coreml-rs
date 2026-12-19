@@ -8,7 +8,10 @@ use crate::types::{FeatureKind, FeatureMap, FeatureValue, ModelDescription, Shap
 use objc2_core_ml::MLModel;
 
 /// Lazy source of batch items consumed by the custom Objective-C `MLBatchProvider`.
-pub trait BatchDataSource: Send {
+///
+/// Implementations must be `Send + Sync` because Core ML may invoke
+/// `-[MLBatchProvider featuresAtIndex:]` concurrently through `&self`.
+pub trait BatchDataSource: Send + Sync {
     fn len(&self) -> usize;
 
     fn is_empty(&self) -> bool {
@@ -211,6 +214,9 @@ fn try_stacked_predict(
         };
         padded_batch = padded_batch.max(allowed_batch);
     }
+    if !validate_stacked_outputs(description, padded_batch) {
+        return None;
+    }
 
     let first = &items[0];
     if first.len() != description.inputs.len() {
@@ -296,6 +302,31 @@ fn try_stacked_predict(
         }
     }
     Some(Ok(per_item))
+}
+
+/// Verifies every model output is a `MultiArray` whose axis 0 can accommodate
+/// `padded_batch` before attempting the dynamic-batch stacking fast path.
+fn validate_stacked_outputs(description: &ModelDescription, padded_batch: usize) -> bool {
+    if description.outputs.is_empty() {
+        return false;
+    }
+    description.outputs.values().all(|spec| match &spec.kind {
+        FeatureKind::MultiArray(info) => match &info.constraint {
+            ShapeConstraint::Unconstrained => true,
+            ShapeConstraint::Fixed(shape) => shape.first() == Some(&padded_batch),
+            ShapeConstraint::Enumerated(shapes) => shapes
+                .iter()
+                .any(|shape| shape.first() == Some(&padded_batch)),
+            ShapeConstraint::Ranges(ranges) => ranges.first().is_some_and(|&(min, max)| {
+                padded_batch >= min
+                    && match max {
+                        Some(upper) => padded_batch <= upper,
+                        None => true,
+                    }
+            }),
+        },
+        _ => false,
+    })
 }
 
 fn stack_arrays(arrays: &[MLArray]) -> Result<MLArray, CoreMLError> {
@@ -437,5 +468,78 @@ mod tests {
         let h1 = MLArray::from(Array::from_shape_vec(vec![1, 2], vec![f16::from_f32(3.0), f16::from_f32(4.0)]).unwrap());
         let hstacked = stack_arrays(&[h0, h1]).unwrap();
         assert_eq!(hstacked.shape(), &[2, 2]);
+    }
+
+    #[test]
+    fn stacked_output_validation_rejects_fixed_and_non_tensor_outputs() {
+        use crate::types::{FeatureSpec, FeatureType, TensorInfo};
+
+        let mut desc = ModelDescription::default();
+        desc.outputs.insert(
+            "y".into(),
+            FeatureSpec {
+                name: "y".into(),
+                feature_type: FeatureType::MultiArray,
+                optional: false,
+                kind: FeatureKind::MultiArray(TensorInfo {
+                    name: "y".into(),
+                    dtype: MLDataType::F32,
+                    shape: vec![],
+                    constraint: ShapeConstraint::Unconstrained,
+                    optional: false,
+                }),
+            },
+        );
+        assert!(validate_stacked_outputs(&desc, 4));
+
+        // Fixed [1, 8] output must NOT use stacked batch=4.
+        desc.outputs.insert(
+            "y".into(),
+            FeatureSpec {
+                name: "y".into(),
+                feature_type: FeatureType::MultiArray,
+                optional: false,
+                kind: FeatureKind::MultiArray(TensorInfo {
+                    name: "y".into(),
+                    dtype: MLDataType::F32,
+                    shape: vec![1, 8],
+                    constraint: ShapeConstraint::Fixed(vec![1, 8]),
+                    optional: false,
+                }),
+            },
+        );
+        assert!(!validate_stacked_outputs(&desc, 4));
+        assert!(validate_stacked_outputs(&desc, 1));
+
+        // Enumerated [1, 8] / [4, 8] accepts batch=4, rejects batch=3.
+        desc.outputs.insert(
+            "y".into(),
+            FeatureSpec {
+                name: "y".into(),
+                feature_type: FeatureType::MultiArray,
+                optional: false,
+                kind: FeatureKind::MultiArray(TensorInfo {
+                    name: "y".into(),
+                    dtype: MLDataType::F32,
+                    shape: vec![1, 8],
+                    constraint: ShapeConstraint::Enumerated(vec![vec![1, 8], vec![4, 8]]),
+                    optional: false,
+                }),
+            },
+        );
+        assert!(validate_stacked_outputs(&desc, 4));
+        assert!(!validate_stacked_outputs(&desc, 3));
+
+        // Non-MultiArray output (e.g. String) must fall back to predictionsFromBatch:.
+        desc.outputs.insert(
+            "label".into(),
+            FeatureSpec {
+                name: "label".into(),
+                feature_type: FeatureType::String,
+                optional: false,
+                kind: FeatureKind::Scalar(FeatureType::String),
+            },
+        );
+        assert!(!validate_stacked_outputs(&desc, 4));
     }
 }

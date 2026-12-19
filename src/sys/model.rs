@@ -15,7 +15,7 @@ use objc2_core_ml::{
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSObjectProtocol, NSString, NSURL};
 
 use crate::error::{CoreMLError, LoadFailure, LoadSource, NativeCoreMLError};
-use crate::mlarray::MLDataType;
+use crate::mlarray::{MLArray, MLDataType};
 use crate::options::{
     ComputePlatform, ModelOptions, PredictOptions, ReshapeFrequency, SpecializationStrategy,
 };
@@ -105,6 +105,14 @@ pub(crate) fn build_model_configuration(
                 }
             }
         }
+    }
+    #[cfg(not(feature = "metal"))]
+    if opts.preferred_metal_device_name.is_some() {
+        #[cfg(feature = "tracing")]
+        tracing::warn!(
+            device_name = ?opts.preferred_metal_device_name,
+            "preferred_metal_device_name requires the `metal` Cargo feature and is ignored"
+        );
     }
     Ok(config)
 }
@@ -569,36 +577,50 @@ pub(crate) fn predict_sync(
                     result = extract_feature_map(&output_provider)
                         .map_err(CoreMLError::InvalidOutput)?;
                 } else {
+                    let mut extract_err: Option<CoreMLError> = None;
                     for (name, slot) in backed_slots {
-                        let verified = unsafe {
-                            output_provider.featureValueForName(&NSString::from_str(&name))
-                        }
-                        .and_then(|fv| unsafe { fv.multiArrayValue() });
-                        if let Some(returned) = verified {
-                            let is_same = verify_backing(
-                                &returned,
-                                slot.buffer.as_ptr().cast(),
-                                &slot.shape,
-                                slot.dtype,
-                            );
-                            if is_same {
-                                let arr = copy_ml_array(&slot.array)
-                                    .map_err(CoreMLError::InvalidOutput)?;
-                                result.insert(name.clone(), FeatureValue::MultiArray(arr));
-                            } else {
-                                let arr =
-                                    copy_ml_array(&returned).map_err(CoreMLError::InvalidOutput)?;
-                                result.insert(name.clone(), FeatureValue::MultiArray(arr));
+                        if extract_err.is_none() {
+                            let verified = unsafe {
+                                output_provider.featureValueForName(&NSString::from_str(&name))
                             }
-                        } else {
-                            return Err(CoreMLError::InvalidOutput(format!(
-                                "prediction missing output '{name}'"
-                            )));
+                            .and_then(|fv| unsafe { fv.multiArrayValue() });
+                            match verified {
+                                Some(returned) => {
+                                    let is_same = verify_backing(
+                                        &returned,
+                                        slot.buffer.as_ptr().cast(),
+                                        &slot.shape,
+                                        slot.dtype,
+                                    );
+                                    let arr_res = if is_same {
+                                        ml_array_from_dense_buffer(&slot.buffer, &slot.shape)
+                                    } else {
+                                        copy_ml_array(&returned)
+                                    };
+                                    match arr_res {
+                                        Ok(arr) => {
+                                            result.insert(name.clone(), FeatureValue::MultiArray(arr));
+                                        }
+                                        Err(msg) => {
+                                            extract_err = Some(CoreMLError::InvalidOutput(msg));
+                                        }
+                                    }
+                                }
+                                None => {
+                                    extract_err = Some(CoreMLError::InvalidOutput(format!(
+                                        "prediction missing output '{name}'"
+                                    )));
+                                }
+                            }
                         }
+                        // Always drop the native wrapper before returning the buffer to the pool.
                         drop(slot.array);
                         if let Some(pool_buffers) = buffers.as_deref_mut() {
                             pool_buffers.insert(name, slot.buffer);
                         }
+                    }
+                    if let Some(err) = extract_err {
+                        return Err(err);
                     }
                 }
                 Ok(result)
@@ -634,6 +656,72 @@ pub(crate) fn predict_sync(
 }
 
 type PredictWaitSlot<T> = Arc<(Mutex<Option<Result<T, CoreMLError>>>, Condvar)>;
+
+fn ml_array_from_dense_buffer(
+    buffer: &PageAlignedBuffer,
+    shape: &[usize],
+) -> Result<MLArray, String> {
+    let bytes = buffer.as_bytes();
+    let count = shape
+        .iter()
+        .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+        .ok_or_else(|| format!("backed output shape {shape:?} overflows usize"))?;
+    let expected_bytes = count
+        .checked_mul(buffer.dtype().byte_size())
+        .ok_or_else(|| "backed output byte size overflows usize".to_string())?;
+    if bytes.len() < expected_bytes {
+        return Err(format!(
+            "backed output buffer too small: need {expected_bytes} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    let slice = &bytes[..expected_bytes];
+    match buffer.dtype() {
+        MLDataType::F64 => {
+            let data = read_dense_vec::<f64>(slice, count);
+            ndarray::Array::from_shape_vec(shape.to_vec(), data)
+                .map(MLArray::Float64Array)
+                .map_err(|e| e.to_string())
+        }
+        MLDataType::F32 => {
+            let data = read_dense_vec::<f32>(slice, count);
+            ndarray::Array::from_shape_vec(shape.to_vec(), data)
+                .map(MLArray::Float32Array)
+                .map_err(|e| e.to_string())
+        }
+        MLDataType::F16 => {
+            let data = read_dense_vec::<half::f16>(slice, count);
+            ndarray::Array::from_shape_vec(shape.to_vec(), data)
+                .map(MLArray::Float16Array)
+                .map_err(|e| e.to_string())
+        }
+        MLDataType::I32 => {
+            let data = read_dense_vec::<i32>(slice, count);
+            ndarray::Array::from_shape_vec(shape.to_vec(), data)
+                .map(MLArray::Int32Array)
+                .map_err(|e| e.to_string())
+        }
+        MLDataType::I8 => {
+            let data = read_dense_vec::<i8>(slice, count);
+            ndarray::Array::from_shape_vec(shape.to_vec(), data)
+                .map(MLArray::Int8Array)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn read_dense_vec<T: Copy>(bytes: &[u8], count: usize) -> Vec<T> {
+    let ptr = bytes.as_ptr().cast::<T>();
+    if (ptr as usize) % std::mem::align_of::<T>() == 0 {
+        unsafe { std::slice::from_raw_parts(ptr, count) }.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            out.push(unsafe { std::ptr::read_unaligned(ptr.add(index)) });
+        }
+        out
+    }
+}
 
 fn run_prediction(
     model: &MLModel,

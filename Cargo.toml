@@ -36,4 +36,4 @@ objc2-metal = { version = "0.3", optional = true }
 [dev-dependencies]
 sha2 = "0.10.9"
 tempfile = "3.0"
-zip = "2.6.1"
+zip = "9.10.0"

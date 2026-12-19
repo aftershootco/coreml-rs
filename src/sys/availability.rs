@@ -31,6 +31,7 @@ pub(crate) fn macos_26() -> bool {
 
 /// Returns the host macOS build version (e.g. `"25D771280a"`) or OS version string
 /// for keying compiled-model caches across OS updates.
+#[cfg(feature = "cache")]
 pub(crate) fn os_build_version() -> String {
     use objc2_foundation::NSProcessInfo;
     with_pool(|| {

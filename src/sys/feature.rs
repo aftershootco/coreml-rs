@@ -219,11 +219,12 @@ pub(crate) fn ns_to_feature_value(value: &MLFeatureValue) -> Result<FeatureValue
 pub(crate) fn build_feature_provider(
     features: &FeatureMap,
     extra: Option<&HashMap<String, Retained<MLFeatureValue>>>,
-) -> Result<Retained<MLDictionaryFeatureProvider>, NativeCoreMLError> {
+) -> Result<Retained<MLDictionaryFeatureProvider>, Box<NativeCoreMLError>> {
     let mut owned: HashMap<String, Retained<MLFeatureValue>> =
         HashMap::with_capacity(features.len() + extra.map_or(0, HashMap::len));
     for (name, value) in features {
-        let ns_value = feature_value_to_ns(value).map_err(|e| NativeCoreMLError::bridge(&e))?;
+        let ns_value =
+            feature_value_to_ns(value).map_err(|e| Box::new(NativeCoreMLError::bridge(&e)))?;
         owned.insert(name.clone(), ns_value);
     }
     if let Some(extra) = extra {
@@ -244,7 +245,7 @@ pub(crate) fn build_feature_provider(
             &any_dict,
         )
     }
-    .map_err(|err| error_from_nserror(&err))
+    .map_err(|err| Box::new(error_from_nserror(&err)))
 }
 
 pub(crate) fn extract_feature_map(
@@ -272,25 +273,34 @@ pub(crate) fn parse_model_description(
     let outputs = parse_feature_specs(&raw_outputs);
 
     let mut states = BTreeMap::new();
-    let state_descs = unsafe { description.stateDescriptionsByName() };
-    let (state_names, state_features) = state_descs.to_vecs();
-    for (name, feature) in state_names.iter().zip(state_features.iter()) {
-        if let Some(constraint) = unsafe { feature.stateConstraint() } {
-            let buffer_shape = unsafe { constraint.bufferShape() };
-            let shape = nsarray_to_shape(&buffer_shape).unwrap_or_default();
-            let dtype = from_ns_data_type(unsafe { constraint.dataType() })
-                .unwrap_or(MLDataType::F16);
-            let name_str = name.to_string();
-            states.insert(
-                name_str.clone(),
-                StateSpec {
-                    name: name_str,
-                    constraint: StateConstraint {
-                        buffer_shape: shape,
-                        dtype,
+    // `stateDescriptionsByName` is macOS 15+ and can return nil on older non-program
+    // model specs despite its nonnull annotation in CoreML headers.
+    let state_descs: Option<Retained<NSDictionary<NSString, MLFeatureDescription>>> =
+        if crate::sys::availability::macos_15() {
+            unsafe { objc2::msg_send![description, stateDescriptionsByName] }
+        } else {
+            None
+        };
+    if let Some(state_descs) = state_descs {
+        let (state_names, state_features) = state_descs.to_vecs();
+        for (name, feature) in state_names.iter().zip(state_features.iter()) {
+            if let Some(constraint) = unsafe { feature.stateConstraint() } {
+                let buffer_shape = unsafe { constraint.bufferShape() };
+                let shape = nsarray_to_shape(&buffer_shape).unwrap_or_default();
+                let dtype = from_ns_data_type(unsafe { constraint.dataType() })
+                    .unwrap_or(MLDataType::F16);
+                let name_str = name.to_string();
+                states.insert(
+                    name_str.clone(),
+                    StateSpec {
+                        name: name_str,
+                        constraint: StateConstraint {
+                            buffer_shape: shape,
+                            dtype,
+                        },
                     },
-                },
-            );
+                );
+            }
         }
     }
 

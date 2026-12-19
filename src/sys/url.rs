@@ -10,35 +10,43 @@ use crate::error::NativeCoreMLError;
 
 /// Converts a raw filesystem path to an `NSURL` without ever interpreting URL
 /// syntax characters (`#`, `%`, `?`, `file:`) or assuming UTF-8.
-pub(crate) fn path_to_file_url(path: &Path, is_dir: bool) -> Result<Retained<NSURL>, NativeCoreMLError> {
+pub(crate) fn path_to_file_url(
+    path: &Path,
+    is_dir: bool,
+) -> Result<Retained<NSURL>, Box<NativeCoreMLError>> {
     let bytes = path.as_os_str().as_bytes();
     if bytes.is_empty() {
-        return Err(NativeCoreMLError::bridge("empty filesystem path"));
+        return Err(Box::new(NativeCoreMLError::bridge("empty filesystem path")));
     }
     let cstr = CString::new(bytes).map_err(|_| {
-        NativeCoreMLError::bridge(&format!(
+        Box::new(NativeCoreMLError::bridge(&format!(
             "filesystem path contains interior NUL byte: {}",
             path.display()
-        ))
+        )))
     })?;
     let ptr = NonNull::new(cstr.as_ptr() as *mut std::ffi::c_char)
-        .ok_or_else(|| NativeCoreMLError::bridge("null path pointer"))?;
-    Ok(unsafe { NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(ptr, is_dir, None) })
+        .ok_or_else(|| Box::new(NativeCoreMLError::bridge("null path pointer")))?;
+    Ok(unsafe {
+        NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(ptr, is_dir, None)
+    })
 }
 
 /// Parses an explicit `file://` URL string. Rejects non-`file://` schemes.
-pub(crate) fn parse_file_url(url_str: &str) -> Result<Retained<NSURL>, NativeCoreMLError> {
+pub(crate) fn parse_file_url(url_str: &str) -> Result<Retained<NSURL>, Box<NativeCoreMLError>> {
     if !url_str.starts_with("file://") {
-        return Err(NativeCoreMLError::bridge(&format!(
+        return Err(Box::new(NativeCoreMLError::bridge(&format!(
             "expected a file:// URL, got: {url_str}"
-        )));
+        ))));
     }
-    let url = NSURL::URLWithString(&NSString::from_str(url_str))
-        .ok_or_else(|| NativeCoreMLError::bridge(&format!("invalid file URL: {url_str}")))?;
+    let url = NSURL::URLWithString(&NSString::from_str(url_str)).ok_or_else(|| {
+        Box::new(NativeCoreMLError::bridge(&format!(
+            "invalid file URL: {url_str}"
+        )))
+    })?;
     if !url.isFileURL() {
-        return Err(NativeCoreMLError::bridge(&format!(
+        return Err(Box::new(NativeCoreMLError::bridge(&format!(
             "URL is not a file URL: {url_str}"
-        )));
+        ))));
     }
     Ok(url)
 }

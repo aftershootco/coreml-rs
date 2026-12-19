@@ -186,13 +186,13 @@ pub(crate) unsafe fn multi_array_borrowed(
     ptr: NonNull<std::ffi::c_void>,
     shape: &[usize],
     dtype: MLDataType,
-) -> Result<Retained<MLMultiArray>, NativeCoreMLError> {
+) -> Result<Retained<MLMultiArray>, Box<NativeCoreMLError>> {
     if !dtype.is_available_on_current_os() {
-        return Err(NativeCoreMLError::bridge(&format!(
+        return Err(Box::new(NativeCoreMLError::bridge(&format!(
             "MLMultiArray data type '{dtype}' is not available on this macOS version"
-        )));
+        ))));
     }
-    let strides = row_major_strides(shape).map_err(|e| NativeCoreMLError::bridge(&e))?;
+    let strides = row_major_strides(shape).map_err(|e| Box::new(NativeCoreMLError::bridge(&e)))?;
     let ns_shape = numbers_to_nsarray(shape);
     let ns_strides = numbers_to_nsarray(&strides);
     let noop = RcBlock::new(|_ptr: NonNull<std::ffi::c_void>| {});
@@ -204,7 +204,7 @@ pub(crate) unsafe fn multi_array_borrowed(
         &ns_strides,
         Some(&noop),
     )
-    .map_err(|err| error_from_nserror(&err))
+    .map_err(|err| Box::new(error_from_nserror(&err)))
 }
 
 /// Verifies inside `getBytesWithHandler:` that Core ML actually wrote densely
@@ -403,36 +403,51 @@ pub(crate) fn copy_ml_array(array: &MLMultiArray) -> Result<MLArray, String> {
     let dtype = from_ns_data_type(raw_type)
         .ok_or_else(|| format!("unsupported MLMultiArrayDataType: {raw_type:?}"))?;
     match dtype {
-        MLDataType::F64 => {
+        MLDataType::F64 => with_array_view::<f64, _>(array, dtype, |v| {
+            MLArray::Float64Array(v.to_owned())
+        })
+        .or_else(|_| {
             let (shape, data) = copy_typed::<f64>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Float64Array)
                 .map_err(|err| err.to_string())
-        }
-        MLDataType::F32 => {
+        }),
+        MLDataType::F32 => with_array_view::<f32, _>(array, dtype, |v| {
+            MLArray::Float32Array(v.to_owned())
+        })
+        .or_else(|_| {
             let (shape, data) = copy_typed::<f32>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Float32Array)
                 .map_err(|err| err.to_string())
-        }
-        MLDataType::F16 => {
+        }),
+        MLDataType::F16 => with_array_view::<f16, _>(array, dtype, |v| {
+            MLArray::Float16Array(v.to_owned())
+        })
+        .or_else(|_| {
             let (shape, data) = copy_typed::<f16>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Float16Array)
                 .map_err(|err| err.to_string())
-        }
-        MLDataType::I32 => {
+        }),
+        MLDataType::I32 => with_array_view::<i32, _>(array, dtype, |v| {
+            MLArray::Int32Array(v.to_owned())
+        })
+        .or_else(|_| {
             let (shape, data) = copy_typed::<i32>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Int32Array)
                 .map_err(|err| err.to_string())
-        }
-        MLDataType::I8 => {
+        }),
+        MLDataType::I8 => with_array_view::<i8, _>(array, dtype, |v| {
+            MLArray::Int8Array(v.to_owned())
+        })
+        .or_else(|_| {
             let (shape, data) = copy_typed::<i8>(array, dtype)?;
             Array::from_shape_vec(shape, data)
                 .map(MLArray::Int8Array)
                 .map_err(|err| err.to_string())
-        }
+        }),
     }
 }
 

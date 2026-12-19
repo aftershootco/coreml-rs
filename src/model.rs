@@ -163,7 +163,7 @@ impl CoreMLModel {
         let (asset, keep_alive) = with_pool(|| {
             asset_from_spec_bytes(bytes).map_err(|error| {
                 CoreMLError::Load(Box::new(crate::error::LoadFailure {
-                    error,
+                    error: *error,
                     source_info: source_info.clone(),
                 }))
             })

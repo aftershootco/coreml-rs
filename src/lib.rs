@@ -1,18 +1,15 @@
-// `CoreMLError` intentionally carries the model state so a failed load can be
-// inspected or retried; boxing that would change the public API, so the
-// large-error lint does not apply here.
-#![allow(clippy::result_large_err)]
-
 #[cfg(not(target_os = "macos"))]
 compile_error!("coreml-rs only supports macOS");
 
-#[allow(dead_code)] // Consumed incrementally by Commits 3-5; removed in Commit 5.
 pub(crate) mod sys;
 
 pub mod batch;
 #[cfg(feature = "cache")]
 pub mod cache;
 pub mod error;
+#[deprecated(
+    note = "raw-pointer FFI helpers were removed in 0.6.0; use top-level modules (`model`, `batch`, `types`, `options`, `error`, `pool`, `cache`)"
+)]
 pub mod ffi;
 pub mod mlarray;
 pub mod mlbatchmodel;
@@ -26,6 +23,10 @@ pub mod types;
 pub use batch::BatchDataSource;
 #[cfg(feature = "cache")]
 pub use cache::{CompiledCache, CACHE_SCHEMA_VERSION};
+pub use error::{
+    CoreMLError, CoreMLLoadError, LoadFailure, LoadSource, MLModelErrorCode, NativeCoreMLError,
+    TimeoutError,
+};
 pub use mlarray::{MLArray, MLArrayTypeError, MLDataType};
 pub use mlmodel::{CoreMLModelOptions, CoreMLModelWithState};
 pub use model::{CoreMLModel, ModelState};

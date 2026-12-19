@@ -1,31 +1,39 @@
-use coreml_rs::{mlbatchmodel::CoreMLBatchModelWithState, ComputePlatform, CoreMLModelOptions};
+use coreml_rs::{
+    ComputePlatform, CoreMLModel, FeatureMap, FeatureValue, ModelOptions, PredictOptions,
+};
 use ndarray::{Array, Array4};
 
 pub fn main() {
     let file = std::fs::read("./demo/model_3.mlmodel").unwrap();
-
-    let model_options = CoreMLModelOptions {
+    let opts = ModelOptions {
         compute_platform: ComputePlatform::CpuAndANE,
+        ..Default::default()
     };
 
-    let mut model = CoreMLBatchModelWithState::from_buf(file, model_options)
-        .load()
-        .unwrap();
+    let model = CoreMLModel::load_bytes(file, &opts).unwrap();
 
     let mut input = Array4::<f32>::zeros((1, 3, 512, 512));
-    input.fill(1.0f32);
+    input.fill(1.0_f32);
 
-    // Add multiple inputs for batch processing
-    for i in 0..10 {
-        model
-            .add_input("image", input.clone().into_dyn(), i)
-            .unwrap();
-    }
+    let batch: Vec<FeatureMap> = (0..10)
+        .map(|_| {
+            let mut map = FeatureMap::new();
+            map.insert(
+                "image".into(),
+                FeatureValue::MultiArray(input.clone().into_dyn().into()),
+            );
+            map
+        })
+        .collect();
 
-    let output = model.predict().unwrap();
-    for output in output.outputs {
-        for (_out, v) in output {
-            let _output: Array<f32, _> = v.try_extract_to_tensor().unwrap();
+    let outputs = model
+        .predict_batch(&batch, &PredictOptions::default())
+        .unwrap();
+    for item in outputs {
+        for (_name, value) in item {
+            if let FeatureValue::MultiArray(tensor) = value {
+                let _output: Array<f32, _> = tensor.try_extract_to_tensor().unwrap();
+            }
         }
     }
 }

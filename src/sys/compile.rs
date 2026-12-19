@@ -15,7 +15,7 @@ use crate::sys::url::{path_to_file_url, url_to_pathbuf};
 pub(crate) fn compile_model(
     package: &Path,
     timeout: Option<Duration>,
-) -> Result<PathBuf, NativeCoreMLError> {
+) -> Result<PathBuf, Box<NativeCoreMLError>> {
     with_pool(|| {
         let is_dir = std::fs::metadata(package).is_ok_and(|meta| meta.is_dir());
         let url = path_to_file_url(package, is_dir)?;
@@ -27,27 +27,30 @@ pub(crate) fn compile_model(
 pub(crate) fn compile_model_at_url(
     model_url: &NSURL,
     timeout: Option<Duration>,
-) -> Result<Retained<NSURL>, NativeCoreMLError> {
+) -> Result<Retained<NSURL>, Box<NativeCoreMLError>> {
     if !macos_13() {
         #[allow(deprecated)]
         return unsafe { MLModel::compileModelAtURL_error(model_url) }
-            .map_err(|err| error_from_nserror(&err));
+            .map_err(|err| Box::new(error_from_nserror(&err)));
     }
 
     struct SendUrl(Retained<NSURL>);
     unsafe impl Send for SendUrl {}
 
-    let state = Arc::new((Mutex::new(None::<Result<SendUrl, NativeCoreMLError>>), Condvar::new()));
+    let state = Arc::new((
+        Mutex::new(None::<Result<SendUrl, Box<NativeCoreMLError>>>),
+        Condvar::new(),
+    ));
     let cb_state = Arc::clone(&state);
     let handler = RcBlock::new(move |compiled: *mut NSURL, error: *mut NSError| {
         let result = if let Some(error) = unsafe { error.as_ref() } {
-            Err(error_from_nserror(error))
+            Err(Box::new(error_from_nserror(error)))
         } else if let Some(url) = unsafe { Retained::retain(compiled) } {
             Ok(SendUrl(url))
         } else {
-            Err(NativeCoreMLError::bridge(
+            Err(Box::new(NativeCoreMLError::bridge(
                 "MLModel.compileModelAtURL failed without reporting an error",
-            ))
+            )))
         };
         let (lock, cvar) = &*cb_state;
         if let Ok(mut guard) = lock.lock() {
@@ -61,7 +64,7 @@ pub(crate) fn compile_model_at_url(
     let (lock, cvar) = &*state;
     let mut guard = lock
         .lock()
-        .map_err(|_| NativeCoreMLError::bridge("compile state lock poisoned"))?;
+        .map_err(|_| Box::new(NativeCoreMLError::bridge("compile state lock poisoned")))?;
     let result = match timeout {
         Some(limit) => {
             let deadline = Instant::now() + limit;
@@ -71,21 +74,21 @@ pub(crate) fn compile_model_at_url(
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(NativeCoreMLError::bridge(&format!(
+                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
                         "Core ML model compilation timed out after {limit:?}"
-                    )));
+                    ))));
                 }
-                let (next_guard, wait_res) = cvar
-                    .wait_timeout(guard, remaining)
-                    .map_err(|_| NativeCoreMLError::bridge("compile state lock poisoned"))?;
+                let (next_guard, wait_res) = cvar.wait_timeout(guard, remaining).map_err(|_| {
+                    Box::new(NativeCoreMLError::bridge("compile state lock poisoned"))
+                })?;
                 guard = next_guard;
                 if let Some(res) = guard.take() {
                     break res;
                 }
                 if wait_res.timed_out() {
-                    return Err(NativeCoreMLError::bridge(&format!(
+                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
                         "Core ML model compilation timed out after {limit:?}"
-                    )));
+                    ))));
                 }
             }
         }
@@ -95,7 +98,7 @@ pub(crate) fn compile_model_at_url(
             }
             guard = cvar
                 .wait(guard)
-                .map_err(|_| NativeCoreMLError::bridge("compile state lock poisoned"))?;
+                .map_err(|_| Box::new(NativeCoreMLError::bridge("compile state lock poisoned")))?;
         },
     };
     let SendUrl(url) = result?;
@@ -106,12 +109,12 @@ pub(crate) fn compile_and_persist(
     package: &Path,
     destination: &Path,
     timeout: Option<Duration>,
-) -> Result<(), NativeCoreMLError> {
+) -> Result<(), Box<NativeCoreMLError>> {
     with_pool(|| {
         let compiled = compile_model(package, timeout)?;
         if let Err(err) = persist_compiled(&compiled, destination) {
             let _ = remove_path(&compiled);
-            return Err(NativeCoreMLError::bridge(&err));
+            return Err(Box::new(NativeCoreMLError::bridge(&err)));
         }
         Ok(())
     })

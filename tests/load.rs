@@ -8,8 +8,8 @@ use std::{
 use coreml_rs::{
     mlarray::MLArray,
     mlbatchmodel::CoreMLBatchModelWithState,
-    mlmodel::{CoreMLError, CoreMLModelLoader},
-    ComputePlatform, CoreMLModelOptions, CoreMLModelWithState,
+    mlmodel::{CoreMLModelLoader, CoreMLLoadError},
+    ComputePlatform, CoreMLError, CoreMLModelOptions, CoreMLModelWithState,
 };
 use ndarray::{Array, IxDyn};
 use sha2::{Digest, Sha256};
@@ -19,6 +19,7 @@ const AFFINE: &[u8] = include_bytes!("fixtures/affine.mlmodel");
 fn cpu_options() -> CoreMLModelOptions {
     CoreMLModelOptions {
         compute_platform: ComputePlatform::Cpu,
+        ..Default::default()
     }
 }
 
@@ -32,13 +33,15 @@ fn f32_output(value: &MLArray) -> &[f32] {
 #[test]
 pub fn load_empty() {
     let m = CoreMLModelWithState::from_buf(vec![], CoreMLModelOptions::default());
-    let res = m.load();
-    match res {
-        Err(CoreMLError::FailedToLoadNative { error, .. }) => {
-            assert!(!error.domain.is_empty());
-            assert!(!error.description.is_empty());
+    match m.load() {
+        Err(CoreMLLoadError {
+            error: CoreMLError::Load(failure),
+            ..
+        }) => {
+            assert!(!failure.error.domain.is_empty());
+            assert!(!failure.error.description.is_empty());
         }
-        other => panic!("expected FailedToLoadNative, got {other:?}"),
+        other => panic!("expected CoreMLError::Load, got {other:?}"),
     }
 }
 
@@ -48,7 +51,7 @@ fn batch_clears_inputs_preserves_out_of_order_and_rejects_sparse() {
         .load()
         .unwrap();
 
-    // Insert index 1 before index 0 to catch `resize_with` truncation.
+    // Insert index 1 before index 0 to ensure out-of-order insertion never truncates.
     let x0 = Array::from_vec(vec![1.0_f32, -2.0, 0.0, 3.0]).into_dyn();
     let x1 = Array::from_vec(vec![2.0_f32, 0.0, -1.0, 4.0]).into_dyn();
     batch.add_input("x", x1, 1).unwrap();
@@ -64,8 +67,11 @@ fn batch_clears_inputs_preserves_out_of_order_and_rejects_sparse() {
 
     // Sparse gap at index 0 must return an error and still clear inputs.
     batch.add_input("x", x0.clone(), 1).unwrap();
-    let err = batch.predict().err().expect("sparse batch should fail");
-    assert!(err.to_string().contains("index 0"), "unexpected error: {err}");
+    let err = batch.predict().expect_err("sparse batch should fail");
+    assert!(
+        err.to_string().contains("index 0"),
+        "unexpected error: {err}"
+    );
 
     // Next batch starts clean without leftover sparse slot 1.
     batch.add_input("x", x0, 0).unwrap();
@@ -80,12 +86,12 @@ fn non_contiguous_input_and_compute_all_match_expected_outputs() {
         AFFINE.to_vec(),
         CoreMLModelOptions {
             compute_platform: ComputePlatform::All,
+            ..Default::default()
         },
     )
     .load()
     .unwrap();
 
-    // Strided non-contiguous array with step 2 -> logical [1.0, -2.0, 0.0, 3.0].
     let mut strided =
         Array::from_vec(vec![1.0_f32, 99.0, -2.0, 99.0, 0.0, 99.0, 3.0, 99.0]).into_dyn();
     strided.slice_collapse(ndarray::s![..;2]);
@@ -95,7 +101,6 @@ fn non_contiguous_input_and_compute_all_match_expected_outputs() {
     assert_eq!(f32_output(&output.outputs["y"]), &[3.0, -3.0, 1.0, 7.0]);
     assert_eq!(f32_output(&output.outputs["z"]), &[-1.0, 2.0, 0.0, -3.0]);
 
-    // Shifted non-zero offset array (standard layout, offset 1) via `remove_axis`/slice:
     let shifted = Array::from_vec(vec![99.0_f32, 1.0, -2.0, 0.0, 3.0]);
     let mut view = shifted.into_dyn();
     view.slice_collapse(ndarray::s![1..]);
@@ -111,22 +116,24 @@ fn missing_model_path_and_invalid_package_keep_native_errors() {
     match CoreMLModelWithState::new(&missing, cpu_options())
         .load()
         .unwrap_err()
+        .error
     {
-        CoreMLError::FailedToLoadNative { error, .. } => {
+        CoreMLError::Native(error) => {
             assert_ne!(error.domain, "coreml-rs");
             assert!(!error.description.is_empty());
         }
-        other => panic!("expected FailedToLoadNative for missing path, got {other:?}"),
+        other => panic!("expected CoreMLError::Native for missing path, got {other:?}"),
     }
 
     match CoreMLModelWithState::from_package(vec![], vec![], cpu_options())
         .load()
         .unwrap_err()
+        .error
     {
-        CoreMLError::FailedToLoadNative { error, .. } => {
-            assert!(!error.description.is_empty());
+        CoreMLError::Load(failure) => {
+            assert!(!failure.error.description.is_empty());
         }
-        other => panic!("expected FailedToLoadNative for invalid package, got {other:?}"),
+        other => panic!("expected CoreMLError::Load for invalid package, got {other:?}"),
     }
 }
 
@@ -151,21 +158,16 @@ pub fn unzip_to_path_from_hash(buf: &[u8]) -> Option<PathBuf> {
         format!("{:x}.cache", hash)
     }
     let name = get_cache_filename(buf);
-
-    // writing to tmp allows faster processing and usage as it's part of swap based in-memory tmpfs
     let path = PathBuf::from_str("/tmp/coreml-aftershoot/").ok()?;
     let path = path.join(name);
-
     let m = path.join("model.mlpackage");
     if m.exists() {
         return None;
     }
-
     _ = std::fs::remove_dir_all(&path);
     _ = std::fs::remove_file(&path);
     let mut res = zip::ZipArchive::new(std::io::Cursor::new(buf)).ok()?;
     res.extract(&path).ok()?;
-
     if m.exists() {
         Some(m)
     } else {
@@ -181,16 +183,13 @@ pub fn reload_from_compiled_path() {
     let Some(path) = unzip_to_path_from_hash(&buf) else {
         return;
     };
-    let m = CoreMLModelWithState::new(&path, CoreMLModelOptions::default());
-    let res = m.load();
-    assert!(!matches!(res, Err(CoreMLError::FailedToLoadStatic(_, _))));
-    let m = res.unwrap();
-    let res = m.unload();
-    assert!(!matches!(res, Err(CoreMLError::FailedToLoadStatic(_, _))));
+    let m = CoreMLModelWithState::new(&path, CoreMLModelOptions::default())
+        .load()
+        .unwrap()
+        .unload()
+        .unwrap();
     _ = std::fs::remove_dir_all(path);
-    let m = res.unwrap();
-    let res = m.load();
-    assert!(!matches!(res, Err(CoreMLError::FailedToLoadStatic(_, _))));
+    let _m = m.load().unwrap();
 }
 
 #[test]
@@ -230,30 +229,32 @@ fn compiled_loads_keep_native_errors_and_allow_retry() {
     let single = CoreMLModelWithState::new_compiled(&path, cpu_options());
     let batch = CoreMLBatchModelWithState::new_compiled(&path, cpu_options());
     let single = match single.load().unwrap_err() {
-        CoreMLError::FailedToLoadNative { error, model } => {
-            assert_ne!(error.domain, "coreml-rs");
-            assert!(!error.description.is_empty());
+        CoreMLLoadError {
+            error: CoreMLError::InvalidPath(_),
+            model,
+        } => {
             assert!(matches!(
-                &model,
+                &*model,
                 CoreMLModelWithState::Unloaded(_, CoreMLModelLoader::CompiledPath(source))
                     if source == &path
             ));
-            model
+            *model
         }
-        error => panic!("expected a native single load error, got {error}"),
+        error => panic!("expected an invalid path single load error, got {error}"),
     };
     let batch = match batch.load().unwrap_err() {
-        CoreMLError::FailedToLoadBatchNative { error, model } => {
-            assert_ne!(error.domain, "coreml-rs");
-            assert!(!error.description.is_empty());
+        CoreMLLoadError {
+            error: CoreMLError::InvalidPath(_),
+            model,
+        } => {
             assert!(matches!(
-                &model,
+                &*model,
                 CoreMLBatchModelWithState::Unloaded(_, CoreMLModelLoader::CompiledPath(source))
                     if source == &path
             ));
-            model
+            *model
         }
-        error => panic!("expected a native batch load error, got {error}"),
+        error => panic!("expected an invalid path batch load error, got {error}"),
     };
 
     let source = directory.path().join("affine.mlmodel");

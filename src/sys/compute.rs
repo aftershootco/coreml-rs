@@ -149,31 +149,28 @@ fn summarize_structure(structure: &MLModelStructure) -> ModelStructureSummary {
 pub(crate) fn load_model_structure(
     compiled_path: &Path,
     timeout: Option<Duration>,
-) -> Result<ModelStructureSummary, NativeCoreMLError> {
+) -> Result<ModelStructureSummary, Box<NativeCoreMLError>> {
     if !macos_14_4() {
-        return Err(NativeCoreMLError::bridge(
+        return Err(Box::new(NativeCoreMLError::bridge(
             "MLModelStructure requires macOS 14.4 or newer",
-        ));
+        )));
     }
     struct SendSummary(ModelStructureSummary);
     unsafe impl Send for SendSummary {}
 
     with_pool(|| {
         let url = path_to_file_url(compiled_path, true)?;
-        let state = Arc::new((
-            Mutex::new(None::<Result<SendSummary, NativeCoreMLError>>),
-            Condvar::new(),
-        ));
+        let state: AsyncSlot<SendSummary> = Arc::new((Mutex::new(None), Condvar::new()));
         let cb_state = Arc::clone(&state);
         let handler = RcBlock::new(move |structure: *mut MLModelStructure, error: *mut NSError| {
             let result = if let Some(error) = unsafe { error.as_ref() } {
-                Err(error_from_nserror(error))
+                Err(Box::new(error_from_nserror(error)))
             } else if let Some(structure) = unsafe { Retained::retain(structure) } {
                 Ok(SendSummary(summarize_structure(&structure)))
             } else {
-                Err(NativeCoreMLError::bridge(
+                Err(Box::new(NativeCoreMLError::bridge(
                     "MLModelStructure returned neither a structure nor an error",
-                ))
+                )))
             };
             let (lock, cvar) = &*cb_state;
             if let Ok(mut guard) = lock.lock() {
@@ -191,31 +188,28 @@ pub(crate) fn load_compute_plan(
     compiled_path: &Path,
     config: &MLModelConfiguration,
     timeout: Option<Duration>,
-) -> Result<ComputePlanSummary, NativeCoreMLError> {
+) -> Result<ComputePlanSummary, Box<NativeCoreMLError>> {
     if !macos_14_4() {
-        return Err(NativeCoreMLError::bridge(
+        return Err(Box::new(NativeCoreMLError::bridge(
             "MLComputePlan requires macOS 14.4 or newer",
-        ));
+        )));
     }
     struct SendPlan(ComputePlanSummary);
     unsafe impl Send for SendPlan {}
 
     with_pool(|| {
         let url = path_to_file_url(compiled_path, true)?;
-        let state = Arc::new((
-            Mutex::new(None::<Result<SendPlan, NativeCoreMLError>>),
-            Condvar::new(),
-        ));
+        let state: AsyncSlot<SendPlan> = Arc::new((Mutex::new(None), Condvar::new()));
         let cb_state = Arc::clone(&state);
         let handler = RcBlock::new(move |plan: *mut MLComputePlan, error: *mut NSError| {
             let result = if let Some(error) = unsafe { error.as_ref() } {
-                Err(error_from_nserror(error))
+                Err(Box::new(error_from_nserror(error)))
             } else if let Some(plan) = unsafe { Retained::retain(plan) } {
                 Ok(SendPlan(summarize_plan(&plan)))
             } else {
-                Err(NativeCoreMLError::bridge(
+                Err(Box::new(NativeCoreMLError::bridge(
                     "MLComputePlan returned neither a plan nor an error",
-                ))
+                )))
             };
             let (lock, cvar) = &*cb_state;
             if let Ok(mut guard) = lock.lock() {
@@ -271,17 +265,17 @@ fn summarize_plan(plan: &MLComputePlan) -> ComputePlanSummary {
     }
 }
 
-type AsyncSlot<T> = Arc<(Mutex<Option<Result<T, NativeCoreMLError>>>, Condvar)>;
+type AsyncSlot<T> = Arc<(Mutex<Option<Result<T, Box<NativeCoreMLError>>>>, Condvar)>;
 
 fn wait_for_result<T>(
     state: &AsyncSlot<T>,
     timeout: Option<Duration>,
     label: &str,
-) -> Result<T, NativeCoreMLError> {
+) -> Result<T, Box<NativeCoreMLError>> {
     let (lock, cvar) = &**state;
     let mut guard = lock
         .lock()
-        .map_err(|_| NativeCoreMLError::bridge(&format!("{label} lock poisoned")))?;
+        .map_err(|_| Box::new(NativeCoreMLError::bridge(&format!("{label} lock poisoned"))))?;
     match timeout {
         Some(limit) => {
             let deadline = Instant::now() + limit;
@@ -291,21 +285,21 @@ fn wait_for_result<T>(
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(NativeCoreMLError::bridge(&format!(
+                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
                         "{label} timed out after {limit:?}"
-                    )));
+                    ))));
                 }
-                let (next_guard, wait_res) = cvar
-                    .wait_timeout(guard, remaining)
-                    .map_err(|_| NativeCoreMLError::bridge(&format!("{label} lock poisoned")))?;
+                let (next_guard, wait_res) = cvar.wait_timeout(guard, remaining).map_err(|_| {
+                    Box::new(NativeCoreMLError::bridge(&format!("{label} lock poisoned")))
+                })?;
                 guard = next_guard;
                 if let Some(res) = guard.take() {
                     return res;
                 }
                 if wait_res.timed_out() {
-                    return Err(NativeCoreMLError::bridge(&format!(
+                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
                         "{label} timed out after {limit:?}"
-                    )));
+                    ))));
                 }
             }
         }
@@ -313,9 +307,9 @@ fn wait_for_result<T>(
             if let Some(res) = guard.take() {
                 return res;
             }
-            guard = cvar
-                .wait(guard)
-                .map_err(|_| NativeCoreMLError::bridge(&format!("{label} lock poisoned")))?;
+            guard = cvar.wait(guard).map_err(|_| {
+                Box::new(NativeCoreMLError::bridge(&format!("{label} lock poisoned")))
+            })?;
         },
     }
 }

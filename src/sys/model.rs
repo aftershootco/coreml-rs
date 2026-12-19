@@ -118,20 +118,17 @@ pub(crate) fn load_model_from_url(
     struct SendModel(Retained<MLModel>);
     unsafe impl Send for SendModel {}
 
-    let state = Arc::new((
-        Mutex::new(None::<Result<SendModel, NativeCoreMLError>>),
-        Condvar::new(),
-    ));
+    let state: ModelWaitSlot<SendModel> = Arc::new((Mutex::new(None), Condvar::new()));
     let cb_state = Arc::clone(&state);
     let handler = RcBlock::new(move |model: *mut MLModel, error: *mut NSError| {
         let result = if let Some(error) = unsafe { error.as_ref() } {
-            Err(error_from_nserror(error))
+            Err(Box::new(error_from_nserror(error)))
         } else if let Some(model) = unsafe { Retained::retain(model) } {
             Ok(SendModel(model))
         } else {
-            Err(NativeCoreMLError::bridge(
+            Err(Box::new(NativeCoreMLError::bridge(
                 "Core ML returned neither a model nor an error",
-            ))
+            )))
         };
         let (lock, cvar) = &*cb_state;
         if let Ok(mut guard) = lock.lock() {
@@ -140,11 +137,12 @@ pub(crate) fn load_model_from_url(
         }
     });
     unsafe { MLModel::loadContentsOfURL_configuration_completionHandler(url, config, &handler) };
-    let SendModel(model) =
-        wait_for_model(&state, timeout).map_err(|error| CoreMLError::Load(Box::new(LoadFailure {
-            error,
+    let SendModel(model) = wait_for_model(&state, timeout).map_err(|error| {
+        CoreMLError::Load(Box::new(LoadFailure {
+            error: *error,
             source_info,
-        })))?;
+        }))
+    })?;
     Ok(model)
 }
 
@@ -157,20 +155,17 @@ pub(crate) fn load_model_from_asset(
     struct SendModel(Retained<MLModel>);
     unsafe impl Send for SendModel {}
 
-    let state = Arc::new((
-        Mutex::new(None::<Result<SendModel, NativeCoreMLError>>),
-        Condvar::new(),
-    ));
+    let state: ModelWaitSlot<SendModel> = Arc::new((Mutex::new(None), Condvar::new()));
     let cb_state = Arc::clone(&state);
     let handler = RcBlock::new(move |model: *mut MLModel, error: *mut NSError| {
         let result = if let Some(error) = unsafe { error.as_ref() } {
-            Err(error_from_nserror(error))
+            Err(Box::new(error_from_nserror(error)))
         } else if let Some(model) = unsafe { Retained::retain(model) } {
             Ok(SendModel(model))
         } else {
-            Err(NativeCoreMLError::bridge(
+            Err(Box::new(NativeCoreMLError::bridge(
                 "Core ML returned neither a model nor an error",
-            ))
+            )))
         };
         let (lock, cvar) = &*cb_state;
         if let Ok(mut guard) = lock.lock() {
@@ -179,24 +174,25 @@ pub(crate) fn load_model_from_asset(
         }
     });
     unsafe { MLModel::loadModelAsset_configuration_completionHandler(asset, config, &handler) };
-    let SendModel(model) =
-        wait_for_model(&state, timeout).map_err(|error| CoreMLError::Load(Box::new(LoadFailure {
-            error,
+    let SendModel(model) = wait_for_model(&state, timeout).map_err(|error| {
+        CoreMLError::Load(Box::new(LoadFailure {
+            error: *error,
             source_info,
-        })))?;
+        }))
+    })?;
     Ok(model)
 }
 
-type ModelWaitSlot<T> = Arc<(Mutex<Option<Result<T, NativeCoreMLError>>>, Condvar)>;
+type ModelWaitSlot<T> = Arc<(Mutex<Option<Result<T, Box<NativeCoreMLError>>>>, Condvar)>;
 
 fn wait_for_model<T>(
     state: &ModelWaitSlot<T>,
     timeout: Option<Duration>,
-) -> Result<T, NativeCoreMLError> {
+) -> Result<T, Box<NativeCoreMLError>> {
     let (lock, cvar) = &**state;
     let mut guard = lock
         .lock()
-        .map_err(|_| NativeCoreMLError::bridge("model load lock poisoned"))?;
+        .map_err(|_| Box::new(NativeCoreMLError::bridge("model load lock poisoned")))?;
     match timeout {
         Some(limit) => {
             let deadline = Instant::now() + limit;
@@ -206,21 +202,21 @@ fn wait_for_model<T>(
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(NativeCoreMLError::bridge(&format!(
+                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
                         "Core ML model load timed out after {limit:?}"
-                    )));
+                    ))));
                 }
-                let (next_guard, wait_res) = cvar
-                    .wait_timeout(guard, remaining)
-                    .map_err(|_| NativeCoreMLError::bridge("model load lock poisoned"))?;
+                let (next_guard, wait_res) = cvar.wait_timeout(guard, remaining).map_err(|_| {
+                    Box::new(NativeCoreMLError::bridge("model load lock poisoned"))
+                })?;
                 guard = next_guard;
                 if let Some(res) = guard.take() {
                     return res;
                 }
                 if wait_res.timed_out() {
-                    return Err(NativeCoreMLError::bridge(&format!(
+                    return Err(Box::new(NativeCoreMLError::bridge(&format!(
                         "Core ML model load timed out after {limit:?}"
-                    )));
+                    ))));
                 }
             }
         }
@@ -230,17 +226,19 @@ fn wait_for_model<T>(
             }
             guard = cvar
                 .wait(guard)
-                .map_err(|_| NativeCoreMLError::bridge("model load lock poisoned"))?;
+                .map_err(|_| Box::new(NativeCoreMLError::bridge("model load lock poisoned")))?;
         },
     }
 }
 
+type AssetParts = (Retained<MLModelAsset>, Vec<Retained<NSData>>);
+
 pub(crate) fn asset_from_spec_bytes(
     spec: Vec<u8>,
-) -> Result<(Retained<MLModelAsset>, Vec<Retained<NSData>>), NativeCoreMLError> {
+) -> Result<AssetParts, Box<NativeCoreMLError>> {
     let data = NSData::from_vec(spec);
     let asset = unsafe { MLModelAsset::modelAssetWithSpecificationData_error(&data) }
-        .map_err(|err| error_from_nserror(&err))?;
+        .map_err(|err| Box::new(error_from_nserror(&err)))?;
     Ok((asset, vec![data]))
 }
 
@@ -381,13 +379,13 @@ pub(crate) fn inspect_asset_functions(
     with_pool(|| {
         let url = path_to_file_url(compiled_path, true)?;
         let asset = unsafe { MLModelAsset::modelAssetWithURL_error(&url) }
-            .map_err(|err| CoreMLError::Native(error_from_nserror(&err)))?;
+            .map_err(|err| CoreMLError::Native(Box::new(error_from_nserror(&err))))?;
         let state: ModelWaitSlot<Vec<String>> = Arc::new((Mutex::new(None), Condvar::new()));
         let cb_state = Arc::clone(&state);
         let handler = RcBlock::new(
             move |names: *mut NSArray<NSString>, error: *mut NSError| {
                 let result = if let Some(error) = unsafe { error.as_ref() } {
-                    Err(error_from_nserror(error))
+                    Err(Box::new(error_from_nserror(error)))
                 } else if let Some(names) = unsafe { Retained::retain(names) } {
                     Ok((0..names.len())
                         .map(|i| names.objectAtIndex(i).to_string())
@@ -413,8 +411,17 @@ pub(crate) fn describe_model(model: &MLModel, compiled_path: Option<&Path>) -> M
         .and_then(|path| inspect_asset_functions(path, Some(Duration::from_secs(5))).ok())
         .unwrap_or_default();
     with_pool(|| {
-        let desc = unsafe { model.modelDescription() };
-        parse_model_description(&desc, function_names)
+        // `-[MLModel modelDescription]` can return nil on `MLIdentity` models
+        // despite its nonnull annotation in CoreML headers.
+        let desc: Option<Retained<objc2_core_ml::MLModelDescription>> =
+            unsafe { objc2::msg_send![model, modelDescription] };
+        match desc {
+            Some(desc) => parse_model_description(&desc, function_names),
+            None => ModelDescription {
+                function_names,
+                ..Default::default()
+            },
+        }
     })
 }
 
@@ -617,10 +624,10 @@ pub(crate) fn predict_sync(
                             return extract_feature_map(&output_provider)
                                 .map_err(CoreMLError::InvalidOutput);
                         }
-                        Err(_) => return Err(CoreMLError::Native(native)),
+                        Err(_) => return Err(CoreMLError::Native(Box::new(native))),
                     }
                 }
-                Err(CoreMLError::Native(native))
+                Err(CoreMLError::Native(Box::new(native)))
             }
         }
     })
@@ -679,15 +686,15 @@ pub(crate) fn predict_with_timeout(
                 let _keep_input_alive = &cb_provider;
                 let res = with_pool(|| {
                     if let Some(error) = unsafe { error.as_ref() } {
-                        Err(CoreMLError::Native(error_from_nserror(error)))
+                        Err(CoreMLError::Native(Box::new(error_from_nserror(error))))
                     } else if let Some(output) = unsafe { Retained::retain(output) } {
                         extract_feature_map(&output)
                             .map(SendMap)
                             .map_err(CoreMLError::InvalidOutput)
                     } else {
-                        Err(CoreMLError::Native(NativeCoreMLError::bridge(
+                        Err(CoreMLError::Native(Box::new(NativeCoreMLError::bridge(
                             "Core ML returned neither an output nor an error",
-                        )))
+                        ))))
                     }
                 });
                 let (lock, cvar) = &*cb_slot;
@@ -753,7 +760,7 @@ pub(crate) fn predict_batch_native(
         if let Some(source_err) = batch_provider.take_error() {
             return Err(source_err);
         }
-        let output_batch = result.map_err(|err| CoreMLError::Native(error_from_nserror(&err)))?;
+        let output_batch = result.map_err(|err| CoreMLError::Native(Box::new(error_from_nserror(&err))))?;
         let out_count = unsafe { output_batch.count() };
         if out_count < 0 {
             return Err(CoreMLError::InvalidOutput(format!(

@@ -187,12 +187,10 @@ impl PixelBuffer {
         Ok(buffer)
     }
 
-    #[allow(dead_code)] // Used by Commit 4/5 feature extraction.
     pub(crate) fn from_cf_retained(inner: CFRetained<CVPixelBuffer>) -> Self {
         Self { inner }
     }
 
-    #[allow(dead_code)] // Used by Commit 4/5 feature binding.
     pub(crate) fn as_cv(&self) -> &CVPixelBuffer {
         &self.inner
     }

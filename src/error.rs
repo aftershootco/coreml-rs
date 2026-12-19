@@ -154,8 +154,8 @@ pub struct LoadFailure {
 #[error("{error}")]
 pub struct CoreMLLoadError<M> {
     #[source]
-    pub error: Box<dyn std::error::Error + Send + Sync>,
-    pub model: M,
+    pub error: CoreMLError,
+    pub model: Box<M>,
 }
 
 /// Error returned when a prediction exceeds its configured timeout.
@@ -191,9 +191,21 @@ pub enum CoreMLError {
     #[error("Core ML operation timed out after {0:?}")]
     Timeout(Duration),
     #[error(transparent)]
-    Native(#[from] NativeCoreMLError),
+    Native(Box<NativeCoreMLError>),
     #[error(transparent)]
     Load(Box<LoadFailure>),
+}
+
+impl From<NativeCoreMLError> for CoreMLError {
+    fn from(value: NativeCoreMLError) -> Self {
+        Self::Native(Box::new(value))
+    }
+}
+
+impl From<Box<NativeCoreMLError>> for CoreMLError {
+    fn from(value: Box<NativeCoreMLError>) -> Self {
+        Self::Native(value)
+    }
 }
 
 impl From<TimeoutError> for CoreMLError {

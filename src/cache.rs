@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -11,10 +13,19 @@ use crate::options::{CacheConfig, CacheKeyMode, ModelOptions};
 use crate::sys::availability::os_build_version;
 use crate::sys::compile::{persist_compiled, remove_path, unique_sibling};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 1;
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 const MANIFEST_NAME: &str = "manifest.json";
 const COMPILED_DIR_NAME: &str = "model.mlmodelc";
+const FAST_FULL_HASH_LIMIT: u64 = 1024 * 1024;
+const SAMPLE_WINDOW_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ArtifactEntry {
+    size: u64,
+    sha256: String,
+    sample_sha256: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct CacheManifest {
@@ -25,6 +36,7 @@ struct CacheManifest {
     os_build_version: String,
     compile_opts_hash: String,
     created_at_unix_secs: u64,
+    artifacts: BTreeMap<String, ArtifactEntry>,
 }
 
 /// Versioned, atomic, multi-process safe cache for compiled `.mlmodelc` bundles.
@@ -35,6 +47,7 @@ struct CacheManifest {
 pub struct CompiledCache {
     dir: PathBuf,
     max_entries: Option<usize>,
+    key_mode: CacheKeyMode,
 }
 
 impl CompiledCache {
@@ -42,6 +55,7 @@ impl CompiledCache {
         Self {
             dir: config.dir.clone(),
             max_entries: config.max_entries,
+            key_mode: config.key_mode,
         }
     }
 
@@ -115,6 +129,16 @@ impl CompiledCache {
         opts: &ModelOptions,
         compile_fn: impl FnOnce(&Path) -> Result<PathBuf, E>,
     ) -> Result<PathBuf, CacheError<E>> {
+        self.get_or_compile_with_status(model_hash, opts, compile_fn)
+            .map(|(path, _)| path)
+    }
+
+    pub(crate) fn get_or_compile_with_status<E>(
+        &self,
+        model_hash: &str,
+        opts: &ModelOptions,
+        compile_fn: impl FnOnce(&Path) -> Result<PathBuf, E>,
+    ) -> Result<(PathBuf, bool), CacheError<E>> {
         std::fs::create_dir_all(&self.dir).map_err(CacheError::Io)?;
         let os_version = os_build_version();
         let opts_hash = hash_compile_options(opts);
@@ -128,8 +152,8 @@ impl CompiledCache {
         let model_dir = entry_dir.join(COMPILED_DIR_NAME);
         let manifest_path = entry_dir.join(MANIFEST_NAME);
 
-        if is_valid_entry(&manifest_path, &model_dir, &key) {
-            return Ok(model_dir);
+        if is_valid_entry(&manifest_path, &model_dir, &key, self.key_mode) {
+            return Ok((model_dir, true));
         }
 
         // Remove any corrupt or partial entry before rebuilding.
@@ -157,6 +181,17 @@ impl CompiledCache {
             )));
         }
 
+        let artifacts = collect_artifacts(&staged_model).map_err(CacheError::Io)?;
+        if artifacts.is_empty() {
+            return Err(CacheError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "compiled model directory contains no artifacts at {}",
+                    staged_model.display()
+                ),
+            )));
+        }
+
         let manifest = CacheManifest {
             schema_version: CACHE_SCHEMA_VERSION,
             key: key.clone(),
@@ -168,6 +203,7 @@ impl CompiledCache {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
+            artifacts,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
             .map_err(|err| CacheError::Io(io::Error::new(io::ErrorKind::InvalidData, err)))?;
@@ -182,7 +218,23 @@ impl CompiledCache {
             let _ = self.prune_oldest(max_entries, &key);
         }
 
-        Ok(model_dir)
+        Ok((model_dir, false))
+    }
+
+    /// Removes the cached entry for `(model_hash, opts)` under its advisory lock.
+    pub fn invalidate(&self, model_hash: &str, opts: &ModelOptions) -> io::Result<()> {
+        if !self.dir.exists() {
+            return Ok(());
+        }
+        let key = Self::compute_key(model_hash, opts);
+        let lock_path = self.dir.join(format!("{key}.lock"));
+        let _lock = FileLock::acquire(&lock_path)?;
+        let entry_dir = self.dir.join(&key);
+        if std::fs::symlink_metadata(&entry_dir).is_ok() {
+            remove_path(&entry_dir)?;
+        }
+        sync_dir(&self.dir);
+        Ok(())
     }
 
     fn prune_oldest(&self, max_entries: usize, keep_key: &str) -> io::Result<()> {
@@ -283,7 +335,214 @@ impl Drop for StagingGuard {
     }
 }
 
-fn is_valid_entry(manifest_path: &Path, model_dir: &Path, expected_key: &str) -> bool {
+fn is_ignored_metadata_entry(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|s| s.starts_with("._") || s == ".DS_Store")
+}
+
+fn is_critical_compiled_file(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("model.mil" | "model.espresso.net" | "model.espresso.shape" | "coremldata.bin")
+    )
+}
+
+fn is_safe_artifact_rel_path(rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    let mut has_normal = false;
+    for component in Path::new(rel).components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            _ => return false,
+        }
+    }
+    has_normal
+}
+
+fn normalize_rel_path(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn hash_file_full(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0_u8; SAMPLE_WINDOW_BYTES];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn hash_sample_windows(file: &mut File, size: u64) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(size.to_le_bytes());
+    let small_limit = (3 * SAMPLE_WINDOW_BYTES) as u64;
+    if size <= small_limit {
+        file.seek(SeekFrom::Start(0))?;
+        let mut buf = [0_u8; SAMPLE_WINDOW_BYTES];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        return Ok(hex_encode(&hasher.finalize()));
+    }
+
+    let mid = (size / 2).saturating_sub((SAMPLE_WINDOW_BYTES / 2) as u64);
+    let tail = size.saturating_sub(SAMPLE_WINDOW_BYTES as u64);
+    let mut buf = [0_u8; SAMPLE_WINDOW_BYTES];
+    for offset in [0_u64, mid, tail] {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut read_total = 0usize;
+        while read_total < SAMPLE_WINDOW_BYTES {
+            let n = file.read(&mut buf[read_total..])?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+        }
+        hasher.update(&buf[..read_total]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn hash_file_sample(path: &Path, size: u64) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    hash_sample_windows(&mut file, size)
+}
+
+fn hash_file_full_and_sample(path: &Path, size: u64) -> io::Result<(String, String)> {
+    let mut file = File::open(path)?;
+    let small_limit = (3 * SAMPLE_WINDOW_BYTES) as u64;
+    let mut full_hasher = Sha256::new();
+    let mut buf = [0_u8; SAMPLE_WINDOW_BYTES];
+
+    if size <= small_limit {
+        let mut sample_hasher = Sha256::new();
+        sample_hasher.update(size.to_le_bytes());
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            full_hasher.update(&buf[..n]);
+            sample_hasher.update(&buf[..n]);
+        }
+        return Ok((
+            hex_encode(&full_hasher.finalize()),
+            hex_encode(&sample_hasher.finalize()),
+        ));
+    }
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        full_hasher.update(&buf[..n]);
+    }
+    let full = hex_encode(&full_hasher.finalize());
+    let sample = hash_sample_windows(&mut file, size)?;
+    Ok((full, sample))
+}
+
+fn collect_artifacts(root: &Path) -> io::Result<BTreeMap<String, ArtifactEntry>> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        out: &mut BTreeMap<String, ArtifactEntry>,
+    ) -> io::Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<io::Result<_>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if is_ignored_metadata_entry(&entry.file_name()) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                walk(root, &path, out)?;
+            } else if meta.is_file() {
+                let rel = normalize_rel_path(root, &path);
+                let size = meta.len();
+                let (sha256, sample_sha256) = hash_file_full_and_sample(&path, size)?;
+                out.insert(
+                    rel,
+                    ArtifactEntry {
+                        size,
+                        sha256,
+                        sample_sha256,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    let mut artifacts = BTreeMap::new();
+    walk(root, root, &mut artifacts)?;
+    Ok(artifacts)
+}
+
+fn verify_artifacts(
+    model_dir: &Path,
+    artifacts: &BTreeMap<String, ArtifactEntry>,
+    key_mode: CacheKeyMode,
+) -> bool {
+    if artifacts.is_empty() {
+        return false;
+    }
+    for (rel, expected) in artifacts {
+        if !is_safe_artifact_rel_path(rel) {
+            return false;
+        }
+        let path = model_dir.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != expected.size {
+            return false;
+        }
+        let check_full = key_mode == CacheKeyMode::FullSha256
+            || expected.size <= FAST_FULL_HASH_LIMIT
+            || is_critical_compiled_file(&path);
+        if check_full {
+            let Ok(actual) = hash_file_full(&path) else {
+                return false;
+            };
+            if actual != expected.sha256 {
+                return false;
+            }
+        } else {
+            let Ok(actual) = hash_file_sample(&path, expected.size) else {
+                return false;
+            };
+            if actual != expected.sample_sha256 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_valid_entry(
+    manifest_path: &Path,
+    model_dir: &Path,
+    expected_key: &str,
+    key_mode: CacheKeyMode,
+) -> bool {
     if !model_dir.is_dir() {
         return false;
     }
@@ -293,7 +552,9 @@ fn is_valid_entry(manifest_path: &Path, model_dir: &Path, expected_key: &str) ->
     let Ok(manifest) = serde_json::from_slice::<CacheManifest>(&bytes) else {
         return false;
     };
-    manifest.schema_version == CACHE_SCHEMA_VERSION && manifest.key == expected_key
+    manifest.schema_version == CACHE_SCHEMA_VERSION
+        && manifest.key == expected_key
+        && verify_artifacts(model_dir, &manifest.artifacts, key_mode)
 }
 
 fn hash_compile_options(opts: &ModelOptions) -> String {
@@ -328,13 +589,19 @@ fn hash_path_recursive(root: &Path, path: &Path, hasher: &mut Sha256) -> io::Res
         let mut entries: Vec<_> = std::fs::read_dir(path)?.collect::<io::Result<_>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
+            if is_ignored_metadata_entry(&entry.file_name()) {
+                continue;
+            }
             hash_path_recursive(root, &entry.path(), hasher)?;
         }
     } else if meta.is_file() {
-        let rel = path.strip_prefix(root).unwrap_or(path);
-        hash_field(hasher, rel.to_string_lossy().as_bytes());
+        if path.file_name().is_some_and(is_ignored_metadata_entry) {
+            return Ok(());
+        }
+        let rel = normalize_rel_path(root, path);
+        hash_field(hasher, rel.as_bytes());
         let mut file = File::open(path)?;
-        let mut buf = [0_u8; 64 * 1024];
+        let mut buf = [0_u8; SAMPLE_WINDOW_BYTES];
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
@@ -347,17 +614,22 @@ fn hash_path_recursive(root: &Path, path: &Path, hasher: &mut Sha256) -> io::Res
 }
 
 fn hash_path_fast_recursive(root: &Path, path: &Path, hasher: &mut Sha256) -> io::Result<()> {
-    const FAST_FULL_HASH_LIMIT: u64 = 1024 * 1024;
     let meta = std::fs::symlink_metadata(path)?;
     if meta.is_dir() && !meta.file_type().is_symlink() {
         let mut entries: Vec<_> = std::fs::read_dir(path)?.collect::<io::Result<_>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
+            if is_ignored_metadata_entry(&entry.file_name()) {
+                continue;
+            }
             hash_path_fast_recursive(root, &entry.path(), hasher)?;
         }
     } else if meta.is_file() {
-        let rel = path.strip_prefix(root).unwrap_or(path);
-        hash_field(hasher, rel.to_string_lossy().as_bytes());
+        if path.file_name().is_some_and(is_ignored_metadata_entry) {
+            return Ok(());
+        }
+        let rel = normalize_rel_path(root, path);
+        hash_field(hasher, rel.as_bytes());
         let len = meta.len();
         hasher.update(len.to_le_bytes());
         if let Ok(mtime) = meta.modified() {
@@ -371,7 +643,7 @@ fn hash_path_fast_recursive(root: &Path, path: &Path, hasher: &mut Sha256) -> io
             || matches!(file_name, Some("Manifest.json" | "model.mlmodel"));
         if hash_contents {
             let mut file = File::open(path)?;
-            let mut buf = [0_u8; 64 * 1024];
+            let mut buf = [0_u8; SAMPLE_WINDOW_BYTES];
             loop {
                 let n = file.read(&mut buf)?;
                 if n == 0 {
@@ -508,5 +780,144 @@ mod tests {
         std::fs::write(&blob, &larger).unwrap();
         let h3 = CompiledCache::hash_path_fast(&pkg).unwrap();
         assert_ne!(h2, h3);
+    }
+
+    #[test]
+    fn ignores_apple_double_and_ds_store_in_source_hashing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("model.mlpackage");
+        let data = pkg.join("Data/com.apple.CoreML");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(pkg.join("Manifest.json"), b"{\"v\":1}").unwrap();
+        std::fs::write(data.join("model.mlmodel"), b"spec-bytes").unwrap();
+
+        let full_before = CompiledCache::hash_path(&pkg).unwrap();
+        let fast_before = CompiledCache::hash_path_fast(&pkg).unwrap();
+
+        std::fs::write(pkg.join("._Manifest.json"), b"appledouble").unwrap();
+        std::fs::write(pkg.join(".DS_Store"), b"finder-meta").unwrap();
+        std::fs::write(data.join("._model.mlmodel"), b"appledouble-spec").unwrap();
+
+        let full_after = CompiledCache::hash_path(&pkg).unwrap();
+        let fast_after = CompiledCache::hash_path_fast(&pkg).unwrap();
+        assert_eq!(full_before, full_after);
+        assert_eq!(fast_before, fast_after);
+    }
+
+    #[test]
+    fn recovers_from_missing_truncated_and_zeroed_compiled_artifacts() {
+        for mode in [CacheKeyMode::FullSha256, CacheKeyMode::MetadataFast] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cache = CompiledCache::new(&CacheConfig {
+                dir: tmp.path().to_path_buf(),
+                key_mode: mode,
+                ..Default::default()
+            });
+            let opts = ModelOptions::default();
+            let mut compiles = 0usize;
+            let large_len = 1024 * 1024 + 128 * 1024;
+
+            let build_model = |dest: &Path, count: &mut usize| -> Result<PathBuf, String> {
+                *count += 1;
+                std::fs::create_dir_all(dest.join("weights")).unwrap();
+                std::fs::write(dest.join("model.mil"), b"program-header-and-body").unwrap();
+                std::fs::write(dest.join("coremldata.bin"), b"coreml-meta").unwrap();
+                std::fs::write(dest.join("weights/weight.bin"), vec![0xA5_u8; large_len]).unwrap();
+                Ok(dest.to_path_buf())
+            };
+
+            let (model_dir, was_hit) = cache
+                .get_or_compile_with_status("hash-art", &opts, |dest| {
+                    build_model(dest, &mut compiles)
+                })
+                .unwrap();
+            assert!(!was_hit);
+            assert_eq!(compiles, 1);
+
+            // Warm hit succeeds.
+            let (_, was_hit) = cache
+                .get_or_compile_with_status::<String>("hash-art", &opts, |_dest| {
+                    panic!("should be a cache hit")
+                })
+                .unwrap();
+            assert!(was_hit);
+
+            // 1) Missing weights file -> must detect and recompile.
+            std::fs::remove_file(model_dir.join("weights/weight.bin")).unwrap();
+            let (_, was_hit) = cache
+                .get_or_compile_with_status("hash-art", &opts, |dest| {
+                    build_model(dest, &mut compiles)
+                })
+                .unwrap();
+            assert!(!was_hit);
+            assert_eq!(compiles, 2);
+
+            // 2) Truncated model.mil -> must detect and recompile.
+            std::fs::write(model_dir.join("model.mil"), b"prog").unwrap();
+            let (_, was_hit) = cache
+                .get_or_compile_with_status("hash-art", &opts, |dest| {
+                    build_model(dest, &mut compiles)
+                })
+                .unwrap();
+            assert!(!was_hit);
+            assert_eq!(compiles, 3);
+
+            // 3) Same-size zeroed critical file (model.mil) -> must detect and recompile.
+            let mil_len = std::fs::metadata(model_dir.join("model.mil")).unwrap().len() as usize;
+            std::fs::write(model_dir.join("model.mil"), vec![0_u8; mil_len]).unwrap();
+            let (_, was_hit) = cache
+                .get_or_compile_with_status("hash-art", &opts, |dest| {
+                    build_model(dest, &mut compiles)
+                })
+                .unwrap();
+            assert!(!was_hit);
+            assert_eq!(compiles, 4);
+
+            // 4) Same-size zeroed >1 MiB weight blob -> must detect in BOTH modes.
+            std::fs::write(model_dir.join("weights/weight.bin"), vec![0_u8; large_len]).unwrap();
+            let (_, was_hit) = cache
+                .get_or_compile_with_status("hash-art", &opts, |dest| {
+                    build_model(dest, &mut compiles)
+                })
+                .unwrap();
+            assert!(!was_hit);
+            assert_eq!(compiles, 5);
+        }
+    }
+
+    #[test]
+    fn invalidate_removes_cached_entry_and_forces_recompile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = CompiledCache::new(&CacheConfig {
+            dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        });
+        let opts = ModelOptions::default();
+        let mut compiles = 0usize;
+
+        let (dir1, hit1) = cache
+            .get_or_compile_with_status::<String>("hash-inv", &opts, |dest| {
+                compiles += 1;
+                std::fs::create_dir_all(dest).unwrap();
+                std::fs::write(dest.join("coremldata.bin"), b"v1").unwrap();
+                Ok(dest.to_path_buf())
+            })
+            .unwrap();
+        assert!(!hit1);
+        assert!(dir1.exists());
+
+        cache.invalidate("hash-inv", &opts).unwrap();
+        assert!(!dir1.exists());
+
+        let (_, hit2) = cache
+            .get_or_compile_with_status::<String>("hash-inv", &opts, |dest| {
+                compiles += 1;
+                std::fs::create_dir_all(dest).unwrap();
+                std::fs::write(dest.join("coremldata.bin"), b"v2").unwrap();
+                Ok(dest.to_path_buf())
+            })
+            .unwrap();
+        assert!(!hit2);
+        assert_eq!(compiles, 2);
     }
 }

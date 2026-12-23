@@ -89,22 +89,35 @@ pub(crate) fn ensure_parent_dir(destination: &Path) -> Result<(), String> {
 
 /// Atomically replaces `destination` with `compiled`, keeping any existing
 /// artifact until the replacement is in place.
+///
+/// Cross-volume moves stage on `destination`'s volume first so `destination`
+/// is never left half-copied if interrupted.
 pub(crate) fn persist_compiled(compiled: &Path, destination: &Path) -> Result<(), String> {
     ensure_parent_dir(destination)?;
     if std::fs::symlink_metadata(destination).is_err() {
         return move_path(compiled, destination);
     }
+    let staged = unique_sibling(destination, "staging");
+    move_path(compiled, &staged)?;
+
     let backup = unique_sibling(destination, "backup");
-    std::fs::rename(destination, &backup)
-        .map_err(|err| format!("failed to move the existing model aside: {err}"))?;
-    match move_path(compiled, destination) {
+    if let Err(err) = std::fs::rename(destination, &backup) {
+        let _ = remove_path(&staged);
+        return Err(format!("failed to move the existing model aside: {err}"));
+    }
+    match std::fs::rename(&staged, destination) {
         Ok(()) => {
             let _ = remove_path(&backup);
             Ok(())
         }
         Err(err) => {
             let _ = std::fs::rename(&backup, destination);
-            Err(err)
+            let _ = remove_path(&staged);
+            Err(format!(
+                "failed to move {} to {}: {err}",
+                staged.display(),
+                destination.display()
+            ))
         }
     }
 }
@@ -112,32 +125,77 @@ pub(crate) fn persist_compiled(compiled: &Path, destination: &Path) -> Result<()
 pub(crate) fn move_path(source: &Path, destination: &Path) -> Result<(), String> {
     match std::fs::rename(source, destination) {
         Ok(()) => Ok(()),
-        Err(rename_err) => match copy_recursive(source, destination) {
-            Ok(()) => {
-                let _ = remove_path(source);
-                Ok(())
-            }
-            Err(copy_err) => {
-                let _ = remove_path(destination);
-                Err(format!(
+        Err(rename_err) => {
+            let staged = unique_sibling(destination, "staging");
+            if let Err(copy_err) = copy_recursive(source, &staged) {
+                let _ = remove_path(&staged);
+                return Err(format!(
                     "failed to move {} to {}: rename failed ({rename_err}); copy failed ({copy_err})",
                     source.display(),
                     destination.display()
-                ))
+                ));
             }
-        },
+            if let Err(staged_err) = std::fs::rename(&staged, destination) {
+                let _ = remove_path(&staged);
+                return Err(format!(
+                    "failed to move {} to {}: rename failed ({rename_err}); staged rename failed ({staged_err})",
+                    source.display(),
+                    destination.display()
+                ));
+            }
+            let _ = remove_path(source);
+            Ok(())
+        }
     }
 }
 
+const MAX_COPY_DEPTH: usize = 64;
+
 fn copy_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    copy_recursive_inner(source, destination, 0)
+}
+
+fn copy_recursive_inner(
+    source: &Path,
+    destination: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "maximum directory or symlink depth exceeded",
+        ));
+    }
     let metadata = std::fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
-        std::os::unix::fs::symlink(std::fs::read_link(source)?, destination)?;
-    } else if metadata.is_dir() {
+        let target = std::fs::read_link(source)?;
+        match std::os::unix::fs::symlink(&target, destination) {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::Unsupported
+                    || matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP)) =>
+            {
+                let target_meta = std::fs::metadata(source)?;
+                copy_dereferenced(source, destination, &target_meta, depth + 1)
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        copy_dereferenced(source, destination, &metadata, depth)
+    }
+}
+
+fn copy_dereferenced(
+    source: &Path,
+    destination: &Path,
+    metadata: &std::fs::Metadata,
+    depth: usize,
+) -> std::io::Result<()> {
+    if metadata.is_dir() {
         std::fs::create_dir_all(destination)?;
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
-            copy_recursive(&entry.path(), &destination.join(entry.file_name()))?;
+            copy_recursive_inner(&entry.path(), &destination.join(entry.file_name()), depth + 1)?;
         }
     } else {
         if let Some(parent) = destination
@@ -170,4 +228,65 @@ pub(crate) fn unique_sibling(path: &Path, tag: &str) -> PathBuf {
         .map(|duration| duration.subsec_nanos())
         .unwrap_or_default();
     path.with_file_name(format!(".{name}.{tag}-{}-{nanos}", std::process::id()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persist_compiled_creates_and_replaces_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src1 = tmp.path().join("src1.mlmodelc");
+        std::fs::create_dir_all(&src1).unwrap();
+        std::fs::write(src1.join("coremldata.bin"), b"v1").unwrap();
+
+        let dest = tmp.path().join("out/model.mlmodelc");
+        persist_compiled(&src1, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("coremldata.bin")).unwrap(), b"v1");
+        assert!(!src1.exists());
+
+        let src2 = tmp.path().join("src2.mlmodelc");
+        std::fs::create_dir_all(&src2).unwrap();
+        std::fs::write(src2.join("coremldata.bin"), b"v2").unwrap();
+        persist_compiled(&src2, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("coremldata.bin")).unwrap(), b"v2");
+        assert!(!src2.exists());
+
+        let leftover: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".staging-") || name.contains(".backup-"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover staging/backup entries: {leftover:?}");
+    }
+
+    #[test]
+    fn persist_compiled_preserves_existing_destination_on_missing_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("model.mlmodelc");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("coremldata.bin"), b"keep").unwrap();
+
+        let missing = tmp.path().join("does-not-exist.mlmodelc");
+        let err = persist_compiled(&missing, &dest).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read(dest.join("coremldata.bin")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn copy_recursive_copies_nested_dirs_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let nested = src.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("data.bin"), b"payload").unwrap();
+        std::os::unix::fs::symlink("sub/data.bin", src.join("link.bin")).unwrap();
+
+        let dst = tmp.path().join("dst");
+        copy_recursive(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("sub/data.bin")).unwrap(), b"payload");
+        assert_eq!(std::fs::read(dst.join("link.bin")).unwrap(), b"payload");
+    }
 }

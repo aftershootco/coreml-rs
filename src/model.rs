@@ -220,22 +220,46 @@ impl CoreMLModel {
         if path.extension().and_then(|e| e.to_str()) == Some("mlmodelc") {
             return Self::load_compiled(path, opts);
         }
-        let (compiled_path, owns_compiled_dir) = resolve_or_compile_path(path, opts)?;
+        let resolved = resolve_or_compile_path(path, opts)?;
         let source_info = LoadSource::ModelPath(path.to_path_buf());
-        let load_res = load_with_fallback(opts, |platform| {
-            with_pool(|| {
-                let url = path_to_file_url(&compiled_path, true)?;
-                let config = build_model_configuration(opts, platform)?;
-                load_model_from_url(&url, &config, opts.load_timeout, source_info.clone())
+        let load_for_compiled = |compiled: &Path| {
+            load_with_fallback(opts, |platform| {
+                with_pool(|| {
+                    let url = path_to_file_url(compiled, true)?;
+                    let config = build_model_configuration(opts, platform)?;
+                    load_model_from_url(&url, &config, opts.load_timeout, source_info.clone())
+                })
             })
-        });
-        let (model, active_platform) = match load_res {
-            Ok(pair) => pair,
+        };
+        let compiled_path = resolved.path;
+        let owns_compiled_dir = resolved.owns_compiled_dir;
+        let ((model, active_platform), compiled_path) = match load_for_compiled(&compiled_path) {
+            Ok(pair) => (pair, compiled_path),
             Err(err) => {
-                if owns_compiled_dir {
-                    let _ = crate::sys::compile::remove_path(&compiled_path);
+                #[cfg(feature = "cache")]
+                if let Some((cache, model_hash)) = resolved.cache_hit {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        path = %compiled_path.display(),
+                        error = %err,
+                        "failed to load cached Core ML model; invalidating cache entry and recompiling"
+                    );
+                    let _ = cache.invalidate(&model_hash, opts);
+                    let rebuilt_path = compile_into_cache(&cache, &model_hash, path, opts)?;
+                    (load_for_compiled(&rebuilt_path)?, rebuilt_path)
+                } else {
+                    if owns_compiled_dir {
+                        let _ = crate::sys::compile::remove_path(&compiled_path);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
+                #[cfg(not(feature = "cache"))]
+                {
+                    if owns_compiled_dir {
+                        let _ = crate::sys::compile::remove_path(&compiled_path);
+                    }
+                    return Err(err);
+                }
             }
         };
         let description = describe_model(&model);
@@ -866,27 +890,61 @@ fn load_with_fallback(
     Err(last_err.expect("platforms is non-empty"))
 }
 
+struct ResolvedCompiledPath {
+    path: PathBuf,
+    owns_compiled_dir: bool,
+    #[cfg(feature = "cache")]
+    cache_hit: Option<(crate::cache::CompiledCache, String)>,
+}
+
+#[cfg(feature = "cache")]
+fn compile_into_cache(
+    cache: &crate::cache::CompiledCache,
+    model_hash: &str,
+    path: &Path,
+    opts: &ModelOptions,
+) -> Result<PathBuf, CoreMLError> {
+    cache
+        .get_or_compile(model_hash, opts, |dest| {
+            compile_and_persist(path, dest, opts.load_timeout)?;
+            Ok::<PathBuf, CoreMLError>(dest.to_path_buf())
+        })
+        .map_err(|err| match err {
+            crate::cache::CacheError::Io(io_err) => CoreMLError::Io(io_err),
+            crate::cache::CacheError::Compile(compile_err) => compile_err,
+        })
+}
+
 fn resolve_or_compile_path(
     path: &Path,
     opts: &ModelOptions,
-) -> Result<(PathBuf, bool), CoreMLError> {
+) -> Result<ResolvedCompiledPath, CoreMLError> {
     #[cfg(feature = "cache")]
     if let Some(cache_cfg) = &opts.cache {
         let cache = crate::cache::CompiledCache::new(cache_cfg);
         let model_hash = crate::cache::CompiledCache::hash_path_with_mode(path, cache_cfg.key_mode)?;
-        return cache
-            .get_or_compile(&model_hash, opts, |dest| {
+        let (compiled_path, was_hit) = cache
+            .get_or_compile_with_status(&model_hash, opts, |dest| {
                 compile_and_persist(path, dest, opts.load_timeout)?;
                 Ok::<PathBuf, CoreMLError>(dest.to_path_buf())
             })
-            .map(|cached| (cached, false))
             .map_err(|err| match err {
                 crate::cache::CacheError::Io(io_err) => CoreMLError::Io(io_err),
                 crate::cache::CacheError::Compile(compile_err) => compile_err,
-            });
+            })?;
+        return Ok(ResolvedCompiledPath {
+            path: compiled_path,
+            owns_compiled_dir: false,
+            cache_hit: was_hit.then_some((cache, model_hash)),
+        });
     }
     compile_model(path, opts.load_timeout)
-        .map(|temp| (temp, true))
+        .map(|temp| ResolvedCompiledPath {
+            path: temp,
+            owns_compiled_dir: true,
+            #[cfg(feature = "cache")]
+            cache_hit: None,
+        })
         .map_err(CoreMLError::Native)
 }
 

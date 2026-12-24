@@ -593,3 +593,81 @@ fn cache_pool_buffers_timeout_fallback_and_compute_plan() {
         assert!(res[2].is_ok());
     }
 }
+
+#[cfg(feature = "cache")]
+#[test]
+fn cache_recovers_from_corrupt_mlpackage_artifacts_and_ignores_apple_double() {
+    use coreml_rs::{CacheKeyMode, CompiledCache};
+
+    fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir_recursive(&src_path, &dst_path);
+            } else {
+                std::fs::copy(&src_path, &dst_path).unwrap();
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = tmp.path().join("strided_odd.mlpackage");
+    copy_dir_recursive(&v2("strided_odd.mlpackage"), &pkg);
+
+    let cache_dir = tmp.path().join("cache");
+    let opts = ModelOptions {
+        compute_platform: ComputePlatform::Cpu,
+        cache: Some(CacheConfig {
+            dir: cache_dir,
+            key_mode: CacheKeyMode::FullSha256,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let x = Array::from_shape_vec(
+        vec![1, 7, 13, 17],
+        (0..1547).map(|i| i as f32 * 0.01).collect(),
+    )
+    .unwrap()
+    .into_dyn();
+    let inputs = map1("x", FeatureValue::MultiArray(x.into()));
+    let pred = PredictOptions::default();
+
+    let model1 = CoreMLModel::load_path(&pkg, &opts).unwrap();
+    let compiled_path = model1.compiled_path().unwrap().to_path_buf();
+    let out1 = model1.predict(&inputs, &pred).unwrap();
+    assert_eq!(unwrap_tensor(&out1, "y").shape(), &[1, 7, 13, 17]);
+    drop(model1);
+
+    // AppleDouble and Finder metadata files must not change package fingerprints.
+    let hash_full_before = CompiledCache::hash_path(&pkg).unwrap();
+    let hash_fast_before = CompiledCache::hash_path_fast(&pkg).unwrap();
+    std::fs::write(pkg.join("._Manifest.json"), b"appledouble").unwrap();
+    std::fs::write(pkg.join(".DS_Store"), b"finder-meta").unwrap();
+    assert_eq!(CompiledCache::hash_path(&pkg).unwrap(), hash_full_before);
+    assert_eq!(
+        CompiledCache::hash_path_fast(&pkg).unwrap(),
+        hash_fast_before
+    );
+
+    // 1) Delete weights/weight.bin -> must rebuild cleanly instead of crashing.
+    let weight_file = compiled_path.join("weights/weight.bin");
+    let mil_file = compiled_path.join("model.mil");
+    assert!(weight_file.exists(), "expected weights/weight.bin in compiled strided_odd");
+    std::fs::remove_file(&weight_file).unwrap();
+    let model2 = CoreMLModel::load_path(&pkg, &opts).unwrap();
+    let out2 = model2.predict(&inputs, &pred).unwrap();
+    assert_eq!(unwrap_tensor(&out2, "y").shape(), &[1, 7, 13, 17]);
+    drop(model2);
+
+    // 2) Same-size in-place zeroing of model.mil -> must detect and rebuild cleanly.
+    let mil_len = std::fs::metadata(&mil_file).unwrap().len() as usize;
+    std::fs::write(&mil_file, vec![0_u8; mil_len]).unwrap();
+    let model3 = CoreMLModel::load_path(&pkg, &opts).unwrap();
+    let out3 = model3.predict(&inputs, &pred).unwrap();
+    assert_eq!(unwrap_tensor(&out3, "y").shape(), &[1, 7, 13, 17]);
+}
